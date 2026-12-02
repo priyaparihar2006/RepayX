@@ -1,2 +1,5 @@
 customer_id,customer_name,phone_number,email,loan_id,emi_amount,due_date,reminder_datetime,channel_strategy,payment_status,timezone
-SAMPLE-1,Sample Customer,,sample@example.invalid,SAMPLE-LOAN-1,8500,2026-10-13,2026-10-13 16:00:37,all,pending,Asia/Kolkata
+RX-CUST-1001,Priya Parihar,+916395300669,priyaparihar240206@gmail.com,LN-2026-8801,12500,2026-11-28,2026-11-25 10:30:00,all,overdue,Asia/Kolkata
+RX-CUST-1002,Rohit Kumar,+919258073878,kumarrohitt0976@gmail.com,LN-2026-8802,8500,2026-11-26,2026-11-25 11:00:00,all,overdue,Asia/Kolkata
+RX-CUST-1003,Nancy Sharma,+917060200849,nancysharmandmitteami@gmail.com,LN-2026-8804,9200,2026-11-25,2026-11-25 12:00:00,all,pending,Asia/Kolkata
+RX-CUST-1004,Siddharth Sharma,+919105830551,sidd204.sk@gmail.com,LN-2026-8805,11000,2026-11-30,2026-11-26 10:00:00,whatsapp,upcoming,Asia/Kolkata
