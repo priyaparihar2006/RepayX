@@ -309,9 +309,42 @@ export interface SmsTestStatus {
 export const automationApi = {
   receivables: () => call<any>('/api/receivables'),
   importReceivables: (filename: string, rows: unknown[]) => call<any>('/api/receivables/import', { method: 'POST', json: { filename, rows } }),
+  updateReceivable: (
+    invoiceId: number,
+    body: {
+      customer_name?: string;
+      customer_phone?: string;
+      customer_email?: string;
+      invoice_date?: string;
+      due_date?: string;
+      invoice_amount?: string;
+      notes?: string;
+    }
+  ) => call<any>(`/api/receivables/${invoiceId}`, { method: 'PATCH', json: body }),
   receivableHistory: (invoiceId: number) => call<any>(`/api/receivables/${invoiceId}/history`),
   recordReceivablePayment: (invoiceId: number, body: { amount: string; payment_date: string; reference?: string }) => call<any>(`/api/receivables/${invoiceId}/payments`, { method: 'POST', json: body }),
   createReceivableReminder: (invoiceId: number, body: { channel: string; language?: string }) => call<any>(`/api/receivables/${invoiceId}/reminder`, { method: 'POST', json: body }),
+  sendReceivableReminder: (
+    invoiceId: number,
+    body: { channel: 'email' | 'whatsapp' | 'sms' | 'all'; message?: string; language?: string }
+  ) => call<any>(`/api/receivables/${invoiceId}/send`, { method: 'POST', json: body }),
+  sendAllReceivables: (body: {
+    channel: 'email' | 'whatsapp' | 'sms' | 'all';
+    scope?: 'all_unpaid' | 'overdue' | 'due_today_and_overdue';
+    invoice_ids?: number[];
+    language?: string;
+  }) => call<any>('/api/receivables/send-all', { method: 'POST', json: body }),
+  receivableAutomation: () => call<any>('/api/receivables/automation'),
+  saveReceivableAutomation: (body: {
+    enabled: boolean;
+    channels: Array<'email' | 'whatsapp' | 'sms'>;
+    pre_due_days: number;
+    on_due_date: boolean;
+    overdue_repeat_days: number;
+    send_time: string;
+    language: 'english' | 'hindi' | 'hinglish';
+  }) => call<any>('/api/receivables/automation', { method: 'PUT', json: body }),
+  runReceivableAutomation: () => call<any>('/api/receivables/automation/run', { method: 'POST', json: {} }),
   classifyReceivableReply: (invoiceId: number, message: string) => call<any>(`/api/receivables/${invoiceId}/reply`, { method: 'POST', json: { message } }),
   emailTestStatus: () => call<EmailTestStatus>('/api/automation/email-test'),
   testEmail: (body: { request_id: string; recipient: string; send_real: boolean; authorized: boolean }) =>
