@@ -272,6 +272,18 @@ CREATE TABLE IF NOT EXISTS receivable_followups (
     channel TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, intent TEXT, promise_date TEXT,
     created_at TEXT NOT NULL, FOREIGN KEY(invoice_id) REFERENCES receivable_invoices(id)
 );
+CREATE TABLE IF NOT EXISTS receivable_automation_settings (
+    business_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    channels_json TEXT NOT NULL DEFAULT '["email","whatsapp"]',
+    pre_due_days INTEGER NOT NULL DEFAULT 2,
+    on_due_date INTEGER NOT NULL DEFAULT 1,
+    overdue_repeat_days INTEGER NOT NULL DEFAULT 3,
+    send_time TEXT NOT NULL DEFAULT '10:00',
+    language TEXT NOT NULL DEFAULT 'english',
+    last_run_at TEXT,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,

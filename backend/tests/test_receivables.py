@@ -70,3 +70,50 @@ def test_receivables_multiple_invoices_opening_amount_and_reply_review(tmp_path)
         ambiguous = client.post("/api/receivables/import", headers=headers, json={"rows": [_row(row_number=4, invoice_number="INV-1003", due_date="01/02/2026")]})
         # API requires ISO dates even when a client preview is bypassed.
         assert ambiguous.json()["rejected"]
+
+
+def test_receivables_edit_send_and_automation_scoped(tmp_path):
+    with _client(tmp_path) as client:
+        headers_a = _auth("business-a")
+        headers_b = _auth("business-b")
+        client.post("/api/receivables/import", headers=headers_a, json={"rows": [_row()]})
+        inv = client.get("/api/receivables", headers=headers_a).json()["invoices"][0]
+
+        # Edit invoice details and enforce paid floor
+        too_low = client.patch(f"/api/receivables/{inv['id']}", headers=headers_a, json={"invoice_amount": "1000.00"})
+        assert too_low.status_code == 422
+        updated = client.patch(
+            f"/api/receivables/{inv['id']}",
+            headers=headers_a,
+            json={"customer_name": "Sharma Retail Pvt Ltd", "due_date": "2026-12-01", "invoice_amount": "30000.00"},
+        )
+        assert updated.status_code == 200
+        assert updated.json()["invoice"]["customer_name"] == "Sharma Retail Pvt Ltd"
+        assert updated.json()["invoice"]["outstanding_paise"] == 2_500_000
+
+        # Business-b cannot edit or send business-a's invoice
+        assert client.patch(f"/api/receivables/{inv['id']}", headers=headers_b, json={"notes": "hack"}).status_code == 404
+        assert client.post(f"/api/receivables/{inv['id']}/send", headers=headers_b, json={"channel": "email"}).status_code == 404
+
+        # Single send & bulk send (sandbox mode in test config simulates delivery)
+        sent = client.post(f"/api/receivables/{inv['id']}/send", headers=headers_a, json={"channel": "email", "language": "hinglish"})
+        assert sent.status_code == 200
+        assert sent.json()["sent_count"] == 1
+
+        bulk = client.post("/api/receivables/send-all", headers=headers_a, json={"channel": "email", "scope": "all_unpaid"})
+        assert bulk.status_code == 200
+        assert bulk.json()["processed"] == 1 and bulk.json()["sent_count"] == 1
+
+        # Automation config + run
+        auto_put = client.put(
+            "/api/receivables/automation",
+            headers=headers_a,
+            json={"enabled": True, "channels": ["email"], "pre_due_days": 2, "on_due_date": True, "overdue_repeat_days": 3, "send_time": "10:00", "language": "english"},
+        )
+        assert auto_put.status_code == 200 and auto_put.json()["settings"]["enabled"] is True
+        auto_get_b = client.get("/api/receivables/automation", headers=headers_b)
+        assert auto_get_b.json()["settings"]["enabled"] is False
+
+        auto_run = client.post("/api/receivables/automation/run", headers=headers_a)
+        assert auto_run.status_code == 200
+        assert auto_run.json()["settings"]["last_run_at"] is not None
