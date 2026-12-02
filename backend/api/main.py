@@ -35,6 +35,7 @@ from api import (
     routes_whatsapp,
     routes_sms,
     routes_payments,
+    routes_receivables,
 )
 from services.sms_service import SMSService, SMSSettings
 from api.errors import register_error_handlers
@@ -133,6 +134,7 @@ def create_app(settings: Settings | None = None, automation: AutomationService |
         routes_sms.router,
         routes_webhooks.router,
         routes_payments.router,
+        routes_receivables.router,
     ):
         app.include_router(router)
 
@@ -194,22 +196,32 @@ def create_app(settings: Settings | None = None, automation: AutomationService |
                     routes.extend(r.original_router.routes)
             return routes
 
-        @app.get("/{full_path:path}")
+        @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"])
         async def serve_spa(request: Request, full_path: str):
             if full_path.startswith("api/") or full_path == "api":
                 normalized = f"/{full_path}"
-                for route in _get_routes():
-                    path = getattr(route, "path", None)
-                    if path == normalized:
+                matching_routes = [
+                    r for r in _get_routes()
+                    if getattr(r, "path", None) == normalized and getattr(r, "endpoint", None) != serve_spa
+                ]
+                if matching_routes:
+                    allowed = sorted({m for r in matching_routes for m in getattr(r, "methods", set())})
+                    for route in matching_routes:
                         methods = getattr(route, "methods", set())
-                        if "GET" in methods and getattr(route, "endpoint", None) != serve_spa:
+                        if request.method in methods:
                             import inspect
                             if inspect.iscoroutinefunction(route.endpoint):
                                 return await route.endpoint()
                             return route.endpoint()
-                        elif "GET" not in methods:
-                            raise HTTPException(status_code=405, detail="Method Not Allowed")
+                    raise HTTPException(
+                        status_code=405,
+                        detail="Method Not Allowed",
+                        headers={"Allow": ", ".join(allowed)} if allowed else None,
+                    )
                 raise HTTPException(status_code=404, detail="Not Found")
+
+            if request.method not in ("GET", "HEAD"):
+                raise HTTPException(status_code=405, detail="Method Not Allowed", headers={"Allow": "GET, HEAD"})
 
             # Missing assets must return 404, never index.html (to prevent MIME type errors in browsers)
             if full_path.startswith("assets/"):

@@ -247,6 +247,32 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id);
 
+-- Business receivables are isolated by business_id and do not touch loan tables.
+CREATE TABLE IF NOT EXISTS receivable_customers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, business_id TEXT NOT NULL, name TEXT NOT NULL,
+    phone TEXT, email TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rc_business ON receivable_customers(business_id);
+CREATE TABLE IF NOT EXISTS receivable_invoices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, business_id TEXT NOT NULL, customer_id INTEGER NOT NULL,
+    reference TEXT NOT NULL, source_type TEXT NOT NULL DEFAULT 'invoice', invoice_date TEXT,
+    due_date TEXT NOT NULL, original_paise INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, UNIQUE(business_id, reference),
+    FOREIGN KEY(customer_id) REFERENCES receivable_customers(id)
+);
+CREATE INDEX IF NOT EXISTS idx_ri_business ON receivable_invoices(business_id,due_date);
+CREATE TABLE IF NOT EXISTS receivable_payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, business_id TEXT NOT NULL, invoice_id INTEGER NOT NULL,
+    amount_paise INTEGER NOT NULL, payment_date TEXT NOT NULL, reference TEXT,
+    kind TEXT NOT NULL DEFAULT 'payment', created_at TEXT NOT NULL,
+    FOREIGN KEY(invoice_id) REFERENCES receivable_invoices(id)
+);
+CREATE TABLE IF NOT EXISTS receivable_followups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, business_id TEXT NOT NULL, invoice_id INTEGER NOT NULL,
+    channel TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, intent TEXT, promise_date TEXT,
+    created_at TEXT NOT NULL, FOREIGN KEY(invoice_id) REFERENCES receivable_invoices(id)
+);
+
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     worker_id TEXT PRIMARY KEY,
     hostname TEXT NOT NULL,
