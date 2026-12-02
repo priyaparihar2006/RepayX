@@ -23,6 +23,8 @@ import { MANAGER_PROFILE } from '../../data/mockData';
 
 export type NavTab =
   | 'overview'
+  | 'receivables'
+  | 'loan-recovery'
   | 'customers'
   | 'whatsapp'
   | 'automation'
@@ -111,6 +113,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   // Primary 6 navigation tabs matching the inspiration design
   const primaryNavItems: NavItem[] = [
+    { id: 'receivables', label: 'Business Receivables', icon: Wallet },
+    { id: 'loan-recovery', label: 'Loan Recovery', icon: CreditCard },
     {
       id: 'overview',
       label: 'Dashboard',

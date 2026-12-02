@@ -307,6 +307,12 @@ export interface SmsTestStatus {
 }
 
 export const automationApi = {
+  receivables: () => call<any>('/api/receivables'),
+  importReceivables: (filename: string, rows: unknown[]) => call<any>('/api/receivables/import', { method: 'POST', json: { filename, rows } }),
+  receivableHistory: (invoiceId: number) => call<any>(`/api/receivables/${invoiceId}/history`),
+  recordReceivablePayment: (invoiceId: number, body: { amount: string; payment_date: string; reference?: string }) => call<any>(`/api/receivables/${invoiceId}/payments`, { method: 'POST', json: body }),
+  createReceivableReminder: (invoiceId: number, body: { channel: string; language?: string }) => call<any>(`/api/receivables/${invoiceId}/reminder`, { method: 'POST', json: body }),
+  classifyReceivableReply: (invoiceId: number, message: string) => call<any>(`/api/receivables/${invoiceId}/reply`, { method: 'POST', json: { message } }),
   emailTestStatus: () => call<EmailTestStatus>('/api/automation/email-test'),
   testEmail: (body: { request_id: string; recipient: string; send_real: boolean; authorized: boolean }) =>
     call<{ run: EmailTestRun }>('/api/automation/email-test', { method: 'POST', json: body }),

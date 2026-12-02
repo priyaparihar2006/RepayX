@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, screen, within } from '@testing-library/react';
 import { DashboardPage } from './Dashboard';
+import { getFirstName, getGreetingForDate } from '../lib/greeting';
 import { installFakeApi, installUnreachableApi } from '../test/fakeApi';
 import { analytics, customerList, summary } from '../test/fixtures';
 import { renderAt } from '../test/render';
@@ -49,5 +50,68 @@ describe('Dashboard', () => {
     renderAt(<DashboardPage />, { url: '/', path: '/' });
     expect(await screen.findByText('Backend unavailable')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument();
+  });
+
+  describe('time-based welcome greeting', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([
+      ['2026-12-02T05:00:00', 'Good Morning, Priya!'],
+      ['2026-12-02T11:59:00', 'Good Morning, Priya!'],
+      ['2026-12-02T12:00:00', 'Good Afternoon, Priya!'],
+      ['2026-12-02T16:59:00', 'Good Afternoon, Priya!'],
+      ['2026-12-02T17:00:00', 'Good Evening, Priya!'],
+      ['2026-12-02T20:59:00', 'Good Evening, Priya!'],
+      ['2026-12-02T21:00:00', 'Hello, Priya!'],
+      ['2026-12-02T04:59:00', 'Hello, Priya!'],
+    ])('shows expected greeting at %s', async (isoLocal, expectedHeading) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.setSystemTime(new Date(isoLocal));
+      installFakeApi({ 'GET /api/analytics': { body: analytics }, 'GET /api/customers': { body: topCustomers } });
+
+      renderAt(<DashboardPage />, { url: '/', path: '/' });
+      const heading = await screen.findByRole('heading', { level: 1 });
+      expect(heading).toHaveTextContent(expectedHeading);
+      expect(heading).toHaveTextContent('👋');
+    });
+
+    it('switches from Good Morning to Good Afternoon at 12:00 PM without a page refresh', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.setSystemTime(new Date('2026-12-02T11:59:50'));
+      installFakeApi({ 'GET /api/analytics': { body: analytics }, 'GET /api/customers': { body: topCustomers } });
+
+      renderAt(<DashboardPage />, { url: '/', path: '/' });
+      expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent('Good Morning, Priya!');
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Good Afternoon, Priya!');
+    });
+
+    it('rechecks the time when the user returns to the tab', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.setSystemTime(new Date('2026-12-02T11:30:00'));
+      installFakeApi({ 'GET /api/analytics': { body: analytics }, 'GET /api/customers': { body: topCustomers } });
+
+      renderAt(<DashboardPage />, { url: '/', path: '/' });
+      expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent('Good Morning, Priya!');
+
+      vi.setSystemTime(new Date('2026-12-02T18:15:00'));
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Good Evening, Priya!');
+    });
+
+    it('supports a configured IANA timezone and first-name extraction', () => {
+      const utcInstant = new Date('2026-12-02T06:30:00Z');
+      expect(getGreetingForDate(utcInstant, 'Asia/Kolkata')).toBe('Good Afternoon');
+      expect(getGreetingForDate(utcInstant, 'America/New_York')).toBe('Hello');
+      expect(getFirstName('Priya Parihar')).toBe('Priya');
+    });
   });
 });

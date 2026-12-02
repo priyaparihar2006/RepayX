@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Calendar,
@@ -33,6 +33,8 @@ import {
 import { useAnalytics } from '../hooks/useAnalytics';
 import type { AnalyticsResponse } from '../types/api';
 import { formatAmount, formatNumber, formatPercent, formatScore } from '../lib/format';
+import { getFirstName, getGreetingForDate, getMsUntilNextGreetingBoundary } from '../lib/greeting';
+import { MANAGER_PROFILE } from '../data/mockData';
 import { ErrorState, LoadingState } from '../components/common/RequestState';
 import { Disclaimer } from '../components/common/Disclaimer';
 import { RiskScoreHistogram } from '../components/analytics/RiskScoreHistogram';
@@ -91,6 +93,34 @@ export const DashboardPage: React.FC = () => {
   const [otsModalOpen, setOtsModalOpen] = useState(false);
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [chartView, setChartView] = useState<'trend' | 'details'>('trend');
+  const [now, setNow] = useState<Date>(() => new Date());
+
+  const userTimeZone = (MANAGER_PROFILE as { timezone?: string }).timezone;
+  const firstName = getFirstName(MANAGER_PROFILE.name);
+  const greeting = getGreetingForDate(now, userTimeZone);
+
+  useEffect(() => {
+    const delayMs = getMsUntilNextGreetingBoundary(now, userTimeZone);
+    const timer = window.setTimeout(() => {
+      setNow(new Date());
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [now, userTimeZone]);
+
+  useEffect(() => {
+    const refreshTime = () => setNow(new Date());
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshTime();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', refreshTime);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', refreshTime);
+    };
+  }, []);
 
   return (
     <AnalyticsPage
@@ -118,7 +148,7 @@ export const DashboardPage: React.FC = () => {
 
               <div className="relative z-10 space-y-2">
                 <h1 className="text-2xl sm:text-3xl font-extrabold text-[#202B25] tracking-tight font-heading flex items-center gap-2">
-                  <span>Good Morning, Priya!</span>
+                  <span>{greeting}, {firstName}!</span>
                   <span className="text-2xl animate-bounce">👋</span>
                 </h1>
                 <p className="text-xs sm:text-sm text-[#77827B]">

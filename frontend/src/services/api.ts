@@ -216,7 +216,7 @@ export interface VoiceDemoResponse {
   success: boolean;
   audio_url: string;
   duration_seconds: number;
-  language: 'hindi' | 'english';
+  language: 'hindi' | 'english' | 'hinglish';
   script?: string;
   cached?: boolean;
 }
@@ -236,7 +236,7 @@ export const voiceApi = {
     }
     return res.json();
   },
-  synthesize: async (text: string, language: 'hindi' | 'english'): Promise<VoiceDemoResponse> => {
+  synthesize: async (text: string, language: 'hindi' | 'english' | 'hinglish'): Promise<VoiceDemoResponse> => {
     const root = baseUrl();
     const res = await fetch(`${root}/api/voice/synthesize`, {
       method: 'POST',

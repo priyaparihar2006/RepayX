@@ -31,6 +31,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
     // Timer to trigger smooth transition after initial animation plays
     timerRef.current = setTimeout(() => {
       startFadeOut();
+
     }, minDisplayDuration);
 
     return () => {

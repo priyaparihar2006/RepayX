@@ -1,6 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router';
 import { voiceApi } from '../../services/api';
+import { getLanguage, VOICE_PREVIEW_LANGUAGES, WHATSAPP_DEMO_LANGUAGES, type LanguageCode } from '../../data/languages';
+import { CONVERSATION_COPY, VOICE_SCRIPTS } from '../../data/localizedConversations';
 import {
   MessageSquare,
   Mic,
@@ -180,15 +182,17 @@ const REAL_CONVERSATIONS: RealBorrowerConversation[] = [
 export const FeatureShowcase: React.FC = () => {
   const navigate = useNavigate();
   // Feature 1: WhatsApp state (Language toggle & Active real conversation)
-  const [waLanguage, setWaLanguage] = useState<'english' | 'hindi'>('english');
+  const [waLanguage, setWaLanguage] = useState<LanguageCode>('english');
   const [activeConvKey, setActiveConvKey] = useState<'rahul' | 'nancy' | 'ananya'>('rahul');
   const [copiedUpi, setCopiedUpi] = useState(false);
+  const [demoReply, setDemoReply] = useState('');
+  const [demoReplyResult, setDemoReplyResult] = useState('');
 
   // Feature 2: Real Voice state & Web Audio controller
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlayingVoice, setIsPlayingVoice] = useState(false);
   const [isLoadingVoice, setIsLoadingVoice] = useState(false);
-  const [voiceLanguage, setVoiceLanguage] = useState<'hindi' | 'english'>('hindi');
+  const [voiceLanguage, setVoiceLanguage] = useState<LanguageCode>('hindi');
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [voiceError, setVoiceError] = useState<string | null>(null);
@@ -205,7 +209,7 @@ export const FeatureShowcase: React.FC = () => {
     };
   }, []);
 
-  const handleLanguageSwitch = (lang: 'hindi' | 'english') => {
+  const handleLanguageSwitch = (lang: LanguageCode) => {
     if (lang === voiceLanguage) return;
     if (audioRef.current) {
       audioRef.current.pause();
@@ -217,6 +221,7 @@ export const FeatureShowcase: React.FC = () => {
     setVoiceError(null);
     setVoiceLanguage(lang);
     setLoadedAudioUrl(null);
+    setDuration(0);
   };
 
   const handleTogglePlay = async () => {
@@ -243,7 +248,9 @@ export const FeatureShowcase: React.FC = () => {
     // Load fresh or cached audio via API
     setIsLoadingVoice(true);
     try {
-      const data = await voiceApi.getDemoAudio(voiceLanguage);
+      const script = VOICE_SCRIPTS[voiceLanguage];
+      if (!script || !getLanguage(voiceLanguage).voice) return;
+      const data = await voiceApi.synthesize(script, voiceLanguage === 'hinglish' ? 'hinglish' : (voiceLanguage as 'hindi' | 'english'));
       const fullUrl = voiceApi.resolveAudioUrl(data.audio_url);
 
       if (!audioRef.current) {
@@ -313,6 +320,27 @@ export const FeatureShowcase: React.FC = () => {
   const [activeEscalationStage, setActiveEscalationStage] = useState<1 | 2 | 3>(1);
 
   const activeConv = REAL_CONVERSATIONS.find((c) => c.id === activeConvKey) || REAL_CONVERSATIONS[0];
+  const activeConvMessages = activeConv.messages.map((message, index) => ({
+    ...message,
+    localizedText: CONVERSATION_COPY[activeConv.id]?.[index]?.[waLanguage] ?? (waLanguage === 'hindi' ? message.hi : message.en),
+  }));
+  const selectedVoiceLanguage = getLanguage(voiceLanguage);
+
+  const handleDemoReply = () => {
+    const text = demoReply.trim();
+    if (!text) return;
+    // This is a local sample interaction; regional-script input never reaches live automation or borrower records.
+    if (/\d{1,2}[/-]\d{1,2}|₹\s*[\d,]+/.test(text) && !/(\d+\s*(day|days|দিন|நாள்|రోజు)|tomorrow|कल|আগামীকাল)/i.test(text)) {
+      setDemoReplyResult('Please confirm the date or amount before we record a promise. No repayment details were changed.');
+    } else if (/(pay|payment|upi|qr|भुगतान|செலுத்த|చెల్ల|পরিশোধ|ଦେୟ)/i.test(text)) {
+      setDemoReplyResult('Payment help is shown in this sample conversation. No live payment was initiated.');
+    } else if (/(\d+\s*(day|days|দিন|நாள்|రోజు)|tomorrow|कल|আগামীকাল)/i.test(text)) {
+      setDemoReplyResult('Sample promise noted for this demo only. No borrower record or reminder schedule was changed.');
+    } else {
+      setDemoReplyResult('Thanks for your message. This localized conversation is a demo; please confirm any payment date or amount with a representative.');
+    }
+    setDemoReply('');
+  };
 
   const handleCopyUpi = (vpa: string, amount: string, loanId: string) => {
     const upiUri = `upi://pay?pa=${encodeURIComponent(vpa)}&pn=RepayX%20Loan%20Recovery&am=${amount.replace(/[^0-9]/g, '')}&cu=INR&tn=${encodeURIComponent(`EMI Payment ${loanId}`)}`;
@@ -360,8 +388,8 @@ export const FeatureShowcase: React.FC = () => {
               <div className="flex items-start gap-3">
                 <CheckCircle2 className="w-5 h-5 text-[#168653] shrink-0 mt-0.5" />
                 <div>
-                  <h4 className="text-xs font-bold text-[#101D25]">Bilingual English & Hindi NLU</h4>
-                  <p className="text-xs text-[#718078]">Understands Hinglish, informal slang, and intent like &quot;Paise 10 tareekh ko dunga&quot;.</p>
+                  <h4 className="text-xs font-bold text-[#101D25]">Multilingual localized conversation demos</h4>
+                  <p className="text-xs text-[#718078]">English, Hindi and Hinglish intent handling is available in live flows. Regional-language scripts are localized demos; live NLU is not yet verified for those languages.</p>
                 </div>
               </div>
               <div className="flex items-start gap-3">
@@ -386,7 +414,7 @@ export const FeatureShowcase: React.FC = () => {
                 <span className="font-semibold text-[#101D25]">Select Real Borrower Conversation:</span>
                 <span className="text-[10px] text-[#168653] font-bold flex items-center gap-1">
                   <span className="w-2 h-2 rounded-full bg-[#168653] animate-pulse" />
-                  Live RepayX NLU
+                  Localized demo conversation
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -415,33 +443,13 @@ export const FeatureShowcase: React.FC = () => {
               </div>
             </div>
 
-            {/* Language Switcher Buttons */}
             <div className="pt-1 flex flex-wrap items-center gap-3 text-xs">
-              <span className="font-semibold text-[#101D25]">Dialogue Language:</span>
-              <button
-                type="button"
-                onClick={() => setWaLanguage('english')}
-                className={`px-3 py-1 rounded-md font-bold transition-all cursor-pointer ${
-                  waLanguage === 'english'
-                    ? 'bg-[#168653] text-white shadow-sm'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                English
-              </button>
-              <button
-                type="button"
-                onClick={() => setWaLanguage('hindi')}
-                className={`px-3 py-1 rounded-md font-bold transition-all cursor-pointer ${
-                  waLanguage === 'hindi'
-                    ? 'bg-[#168653] text-white shadow-sm'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                Hinglish / हिंदी
-              </button>
+              <label htmlFor="showcase-whatsapp-language" className="font-semibold text-[#101D25]">Dialogue language:</label>
+              <select id="showcase-whatsapp-language" aria-label="WhatsApp demo language" value={waLanguage} onChange={(event) => setWaLanguage(event.target.value as LanguageCode)} className="max-w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#168653]">
+                {WHATSAPP_DEMO_LANGUAGES.map((language) => <option key={language.code} value={language.code}>{language.label} ({language.nativeLabel})</option>)}
+              </select>
+              <span className="text-[10px] text-slate-500">Localized demo · English/Hindi/Hinglish live NLU</span>
             </div>
-
             <div className="pt-2">
               <button
                 onClick={() => navigate('/whatsapp')}
@@ -490,15 +498,17 @@ export const FeatureShowcase: React.FC = () => {
                     </span>
                   </div>
 
-                  {activeConv.messages.map((msg, index) => {
+                  {activeConvMessages.map((msg, index) => {
                     const isAi = msg.sender === 'ai';
-                    const text = waLanguage === 'english' ? msg.en : msg.hi;
+                    const text = msg.localizedText;
+                    const direction = getLanguage(waLanguage).direction;
 
                     if (isAi) {
                       return (
                         <div
                           key={index}
-                          className="max-w-[88%] bg-[#005c4b] text-white p-3 rounded-xl rounded-tl-none space-y-2 shadow-sm"
+                          className="max-w-[88%] bg-[#005c4b] text-white p-3 rounded-xl rounded-tl-none space-y-2 shadow-sm [unicode-bidi:plaintext]"
+                          dir={direction}
                         >
                           {msg.badge && (
                             <div className="text-[10px] font-bold text-[#5DE5A1] flex items-center gap-1">
@@ -522,10 +532,10 @@ export const FeatureShowcase: React.FC = () => {
                                         LIVE
                                       </span>
                                     </div>
-                                    <div className="text-[10px] text-emerald-200/80 font-mono">{activeConv.vpa}</div>
+                                    <div dir="ltr" className="text-[10px] text-emerald-200/80 font-mono">{activeConv.vpa}</div>
                                   </div>
                                 </div>
-                                <div className="text-right">
+                                <div dir="ltr" className="text-right">
                                   <div className="text-xs font-black text-[#5DE5A1] font-mono">{activeConv.amount}</div>
                                   <div className="text-[9px] text-slate-300">Loan {activeConv.loanId}</div>
                                 </div>
@@ -564,7 +574,8 @@ export const FeatureShowcase: React.FC = () => {
                     return (
                       <div
                         key={index}
-                        className="max-w-[85%] ml-auto bg-[#202c33] text-white p-3 rounded-xl rounded-tr-none space-y-1 shadow-sm"
+                        className="max-w-[85%] ml-auto bg-[#202c33] text-white p-3 rounded-xl rounded-tr-none space-y-1 shadow-sm [unicode-bidi:plaintext]"
+                        dir={direction}
                       >
                         <p className="whitespace-pre-line leading-relaxed">{text}</p>
                         <div className="text-[9px] text-right text-slate-400">{msg.time}</div>
@@ -573,12 +584,12 @@ export const FeatureShowcase: React.FC = () => {
                   })}
                 </div>
 
-                {/* Bottom WhatsApp bar */}
-                <div className="bg-[#1f2c34] p-2.5 flex items-center justify-between text-slate-400 text-[11px] border-t border-white/5">
-                  <span className="italic">Type a message...</span>
-                  <div className="w-7 h-7 rounded-full bg-[#00a884] flex items-center justify-center text-white">
-                    <Send className="w-3.5 h-3.5" />
+                <div className="bg-[#1f2c34] px-3 py-2 border-t border-white/5 space-y-1.5">
+                  <div className="flex gap-2">
+                    <input aria-label="Type a sample borrower reply" value={demoReply} onChange={(event) => setDemoReply(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') handleDemoReply(); }} dir={getLanguage(waLanguage).direction} placeholder="Type a sample reply..." className="min-w-0 flex-1 rounded-lg bg-white px-3 py-2 text-xs text-slate-900" />
+                    <button type="button" onClick={handleDemoReply} className="rounded-lg bg-[#00a884] px-3 py-2 text-xs font-bold text-white">Send</button>
                   </div>
+                  {demoReplyResult && <p role="status" className="text-[10px] text-slate-200">{demoReplyResult}</p>}
                 </div>
               </div>
             </div>
@@ -605,26 +616,11 @@ export const FeatureShowcase: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex gap-1.5 text-[10px]">
-                  <button
-                    type="button"
-                    onClick={() => handleLanguageSwitch('hindi')}
-                    className={`px-2.5 py-1 rounded font-bold cursor-pointer transition-all ${
-                      voiceLanguage === 'hindi' ? 'bg-[#168653] text-white shadow-sm' : 'bg-white/10 text-slate-300 hover:bg-white/15'
-                    }`}
-                  >
-                    Hindi
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleLanguageSwitch('english')}
-                    className={`px-2.5 py-1 rounded font-bold cursor-pointer transition-all ${
-                      voiceLanguage === 'english' ? 'bg-[#168653] text-white shadow-sm' : 'bg-white/10 text-slate-300 hover:bg-white/15'
-                    }`}
-                  >
-                    English
-                  </button>
-                </div>
+                <label className="sr-only" htmlFor="showcase-voice-language">Voice preview language</label>
+                <select id="showcase-voice-language" aria-label="Voice preview language" value={voiceLanguage} onChange={(event) => handleLanguageSwitch(event.target.value as LanguageCode)} className="max-w-[52%] rounded-md border border-white/15 bg-[#142630] px-2 py-1.5 text-[10px] font-bold text-white focus:outline-none focus:ring-2 focus:ring-[#5DE5A1]">
+                  {VOICE_PREVIEW_LANGUAGES.map((language) => <option key={language.code} value={language.code}>{language.label} ({language.nativeLabel})</option>)}
+                  {WHATSAPP_DEMO_LANGUAGES.filter((language) => !language.voice).map((language) => <option key={language.code} value={language.code}>{language.label} ({language.nativeLabel}) · text only</option>)}
+                </select>
               </div>
 
               {/* Animated Waveform Display */}
@@ -670,7 +666,7 @@ export const FeatureShowcase: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleTogglePlay}
-                      disabled={isLoadingVoice}
+                      disabled={isLoadingVoice || !selectedVoiceLanguage.voice}
                       className="p-3 rounded-full bg-gradient-to-r from-[#168653] to-[#5DE5A1] text-[#101D25] font-bold shadow-lg shadow-[#168653]/30 hover:scale-105 active:scale-95 transition-all cursor-pointer disabled:opacity-75 disabled:cursor-wait"
                       aria-label={isPlayingVoice ? 'Pause voice audio' : 'Play voice audio'}
                     >
@@ -697,16 +693,18 @@ export const FeatureShowcase: React.FC = () => {
 
                     <div className="flex flex-col">
                       <span className="text-xs font-semibold text-slate-200">
-                        {isLoadingVoice
+                        {!selectedVoiceLanguage.voice
+                          ? 'Voice preview unavailable'
+                          : isLoadingVoice
                           ? 'Synthesizing Neural Speech...'
                           : isPlayingVoice
-                          ? `Playing ${voiceLanguage === 'hindi' ? 'Hindi' : 'English'} Audio...`
+                          ? `Playing ${selectedVoiceLanguage.label} Audio...`
                           : currentTime > 0
                           ? 'Paused'
-                          : `Listen in ${voiceLanguage === 'hindi' ? 'Hindi' : 'English'}`}
+                          : `Listen in ${selectedVoiceLanguage.label}`}
                       </span>
                       <span className="text-[10px] text-slate-400">
-                        {formatAudioTime(currentTime)} / {formatAudioTime(duration || (voiceLanguage === 'hindi' ? 7 : 6))}
+                        {selectedVoiceLanguage.voice ? `${formatAudioTime(currentTime)} / ${formatAudioTime(duration || (voiceLanguage === 'hindi' ? 7 : 6))}` : 'Transcript available; matching audio is not configured.'}
                       </span>
                     </div>
                   </div>
@@ -739,17 +737,9 @@ export const FeatureShowcase: React.FC = () => {
               <div className="p-3.5 rounded-xl bg-[#0b141a] border border-white/5 text-xs text-slate-300 font-mono">
                 <div className="text-[10px] text-[#5DE5A1] uppercase font-bold mb-1 flex items-center gap-1.5">
                   <Volume2 className="w-3.5 h-3.5" />
-                  <span>Synthesized Outbound Dialogue ({voiceLanguage === 'hindi' ? 'Hindi' : 'English'}):</span>
+                  <span>Synthesized Outbound Dialogue ({selectedVoiceLanguage.label}):</span>
                 </div>
-                {voiceLanguage === 'hindi' ? (
-                  <p className="leading-relaxed">
-                    &quot;नमस्ते राहुल जी, मैं RepayX से बोल रही हूँ। आपके लोन की EMI देय तिथि से आगे निकल चुकी है। क्या आप आज शाम तक भुगतान कर पाएंगे?&quot;
-                  </p>
-                ) : (
-                  <p className="leading-relaxed">
-                    &quot;Hello Rahul, this is RepayX calling. Your loan EMI payment is overdue. Would you be able to complete your payment by this evening?&quot;
-                  </p>
-                )}
+                <p dir={selectedVoiceLanguage.direction} className="leading-relaxed [unicode-bidi:plaintext]">&quot;{VOICE_SCRIPTS[voiceLanguage] ?? 'A matching localized voice script is not available yet.'}&quot;</p>
               </div>
             </div>
           </div>
