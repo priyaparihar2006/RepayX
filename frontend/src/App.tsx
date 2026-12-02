@@ -68,10 +68,13 @@ const RepaymentAnalyticsPage = lazyWithRetry(() => import('./pages/RepaymentAnal
 const CustomerDetailsPage = lazyWithRetry(() => import('./pages/CustomerDetails').then((m) => ({ default: m.CustomerDetailsPage })));
 const WhatsAppPage = lazyWithRetry(() => import('./pages/WhatsApp').then((m) => ({ default: m.WhatsAppPage })));
 const AutomationPage = lazyWithRetry(() => import('./pages/Automation').then((m) => ({ default: m.AutomationPage })));
+const BusinessReceivablesPage = lazyWithRetry(() => import('./components/receivables/BusinessReceivablesPage').then((m) => ({ default: m.BusinessReceivablesPage })));
 
 // URL for each sidebar tab. 'ai-assistant' opens the drawer instead of a page.
 const TAB_PATHS: Record<Exclude<NavTab, 'ai-assistant'>, string> = {
   overview: '/dashboard',
+  receivables: '/business/receivables',
+  'loan-recovery': '/demo/overview',
   customers: '/customers',
   whatsapp: '/whatsapp',
   automation: '/automation',
@@ -91,6 +94,8 @@ const TAB_PATHS: Record<Exclude<NavTab, 'ai-assistant'>, string> = {
 };
 
 function tabForPath(pathname: string): NavTab {
+  if (pathname.startsWith('/business/receivables')) return 'receivables';
+  if (pathname.startsWith('/demo/overview')) return 'loan-recovery';
   if (pathname.startsWith('/customers') || pathname.startsWith('/demo-customers')) return 'customers';
   if (pathname === '/dashboard' || pathname === '/overview') return 'overview';
   const match = (Object.entries(TAB_PATHS) as [NavTab, string][]).find(([, path]) => path !== '/' && pathname.startsWith(path));
@@ -102,6 +107,8 @@ function pageMeta(pathname: string): { title: string; breadcrumb: string } {
   if (customer) return { title: `Customer ${decodeURIComponent(customer[1])}`, breadcrumb: `Customers / ${decodeURIComponent(customer[1])}` };
   if (pathname.startsWith('/demo-customers')) return { title: 'Demo Customer Workflow', breadcrumb: 'Demo / Customers' };
   switch (tabForPath(pathname)) {
+    case 'receivables': return { title: 'Business Receivables', breadcrumb: 'Business / Receivables' };
+    case 'loan-recovery': return { title: 'Loan Recovery Workspace', breadcrumb: 'Loan Recovery' };
     case 'overview':
       return { title: 'Risk Dashboard', breadcrumb: 'Dashboard' };
     case 'customers':
@@ -282,6 +289,7 @@ function DashboardLayout() {
                 <Route path="/customers/:customerId" element={<CustomerDetailsPage />} />
                 <Route path="/whatsapp" element={<WhatsAppPage />} />
                 <Route path="/automation" element={<AutomationPage />} />
+                <Route path="/business/receivables" element={<BusinessReceivablesPage />} />
 
                 {/* Demo workflow pages (sample data) */}
                 <Route
