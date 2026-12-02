@@ -1,0 +1,3 @@
+customer_name,customer_phone,customer_email,invoice_number,invoice_date,due_date,invoice_amount,amount_paid,notes
+Priya Parihar,6395300669,priyaparihar240206@gmail.com,INV-1001,2026-11-01,2026-11-30,25000.00,5000.00,November stock order
+Siddharth,9105830551,sidd2004.sk@gmail.com,INV-1002,2026-11-10,2026-12-02,18500.00,0.00,Monthly inventory supply
