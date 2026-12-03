@@ -557,11 +557,9 @@ class WhatsAppService:
                 if res.get("connected") or current_status in ("AUTHENTICATING", "CONNECTED"):
                     return res
                 if not res.get("connected") and not res.get("qr_code") and current_status not in ("AUTHENTICATING", "CONNECTING", "GENERATING"):
-                    # Only reset if bridge is genuinely in an idle or dead state, never while authenticating or connecting
+                    # Only reset if bridge is genuinely in an idle or expired state, never while authenticating or connecting
                     try:
-                        self._bridge("disconnect", {})
-                        time.sleep(0.5)
-                        retry_res = self._bridge("qr/generate", {})
+                        retry_res = self._bridge("reconnect", {})
                         if retry_res.get("qr_code"):
                             return retry_res
                     except Exception:

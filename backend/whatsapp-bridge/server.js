@@ -29,7 +29,7 @@ async function createBridge(deps = {}) {
   app.use(cors());
   app.use(express.json({ limit: '16mb' }));
   let socket = null, state = 'DISCONNECTED', qrImage = null, qrExpires = 0, user = null;
-  let initializing = false, reconnectTimer, reconnects = 0, error = null, pairingReady = false, generation = 0;
+  let initPromise = null, credsSavePromise = Promise.resolve(), reconnectTimer, reconnects = 0, qrCount = 0, error = null, pairingReady = false, generation = 0;
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
   // Persistent store for sent & received messages to fulfill getMessage retry requests (eliminates "Waiting for this message")
@@ -104,15 +104,16 @@ async function createBridge(deps = {}) {
   }
 
   async function connect() {
-    if (initializing || socket) return;
+    if (socket) return;
+    if (initPromise) return initPromise;
     clearTimeout(reconnectTimer);
-    initializing = true;
     const currentGeneration = ++generation;
     if (state !== 'AUTHENTICATING') {
       state = 'CONNECTING';
     }
     error = null;
-    try {
+    initPromise = (async () => {
+      try {
       // 1. Resolve dynamic live WhatsApp Web client version to prevent mobile "Couldn't link device" reject
       let waVersion = [2, 3000, 1054746309];
       try {
@@ -127,12 +128,13 @@ async function createBridge(deps = {}) {
         console.warn('[WhatsApp] Version fetch notice (using fallback):', verErr.message);
       }
 
-      // 2. Load Multi-File Auth State
+      // 2. Load Multi-File Auth State (wait for any pending creds write first)
+      await credsSavePromise.catch(() => {});
       const { state: auth, saveCreds } = await baileys.useMultiFileAuthState(authDir);
       if (currentGeneration !== generation) return;
 
       // 3. Wrap keys in makeCacheableSignalKeyStore for Signal protocol transaction stability
-      const pinoLogger = pino({ level: 'silent' });
+      const pinoLogger = pino({ level: 'warn' });
       const signalKeys = baileys.makeCacheableSignalKeyStore
         ? baileys.makeCacheableSignalKeyStore(auth.keys, pinoLogger)
         : (auth.keys || {});
@@ -142,6 +144,7 @@ async function createBridge(deps = {}) {
         ? baileys.Browsers.macOS('Chrome')
         : (baileys.Browsers && baileys.Browsers.ubuntu ? baileys.Browsers.ubuntu('Chrome') : ['Mac OS', 'Chrome', '14.4.1']);
 
+      qrCount = 0;
       const current = baileys.default({
         version: waVersion,
         auth: {
@@ -152,7 +155,6 @@ async function createBridge(deps = {}) {
         browser: browserSig,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
-        qrTimeout: 60000,
         syncFullHistory: false,
         markOnlineOnConnect: true,
         msgRetryCounterCache,
@@ -168,7 +170,9 @@ async function createBridge(deps = {}) {
         },
       });
       socket = current;
-      current.ev.on('creds.update', saveCreds);
+      current.ev.on('creds.update', () => {
+        credsSavePromise = Promise.resolve(saveCreds()).catch(err => console.warn('[WhatsApp] saveCreds warning:', err.message));
+      });
 
       // Listen for incoming WhatsApp messages for Two-Way AI Autonomous Conversations
       current.ev.on('messages.upsert', async ({ messages: incomingMsgs, type }) => {
@@ -181,8 +185,10 @@ async function createBridge(deps = {}) {
         for (const msg of incomingMsgs) {
           if (!msg.message || msg.key.fromMe) continue;
           const remoteJid = msg.key.remoteJid || '';
-          if (!remoteJid.endsWith('@s.whatsapp.net')) continue;
-          const senderPhone = remoteJid.split('@')[0].replace(/\D/g, '');
+          const altJid = msg.key.remoteJidAlt || '';
+          const pnJid = remoteJid.endsWith('@s.whatsapp.net') ? remoteJid : (altJid.endsWith('@s.whatsapp.net') ? altJid : '');
+          if (!pnJid) continue;
+          const senderPhone = pnJid.split('@')[0].replace(/\D/g, '');
           const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
           if (!text.trim()) continue;
 
@@ -246,17 +252,25 @@ async function createBridge(deps = {}) {
 
       current.ev.on('connection.update', async update => {
         if (socket !== current) return;
+        if (update.isNewLogin) {
+          state = 'AUTHENTICATING';
+          qrImage = null;
+          qrExpires = 0;
+          console.log('[WhatsApp] Phone scanned QR (isNewLogin). Completing Signal key exchange...');
+        }
         if (update.qr) {
           pairingReady = true;
-          const expires = Date.now() + 60000;
+          qrCount++;
+          const ttlMs = qrCount === 1 ? 45000 : 20000;
+          const expires = Date.now() + ttlMs;
           try {
             const image = await QRCode.toDataURL(update.qr, { width: 360, margin: 3 });
-            if (socket !== current || state === 'CONNECTED') return;
+            if (socket !== current || state === 'CONNECTED' || state === 'AUTHENTICATING') return;
             qrImage = image;
             qrExpires = expires;
             state = 'SCAN_QR_CODE';
             error = null;
-            console.log('[WhatsApp] Live pairing QR code ready (expires in 60s).');
+            console.log(`[WhatsApp] Live pairing QR code #${qrCount} ready (expires in ${Math.round(ttlMs / 1000)}s).`);
           } catch { error = 'Could not render QR code.'; }
         }
         if (update.connection === 'connecting') {
@@ -285,6 +299,8 @@ async function createBridge(deps = {}) {
           const closeCode = update.lastDisconnect?.error?.output?.statusCode
             || update.lastDisconnect?.error?.statusCode
             || update.lastDisconnect?.error?.status;
+          const closeReason = update.lastDisconnect?.error?.message || 'unknown';
+          console.log(`[WhatsApp] Socket closed (code=${closeCode}, state=${state}, reason=${closeReason})`);
           const isLoggedOut = closeCode === baileys.DisconnectReason?.loggedOut || closeCode === 401;
           const isRestart = closeCode === baileys.DisconnectReason?.restartRequired || closeCode === 515;
           socket = null;
@@ -322,6 +338,10 @@ async function createBridge(deps = {}) {
               error = 'Reconnecting to WhatsApp...';
               const delay = state === 'AUTHENTICATING' ? 300 : Math.min(Math.max(reconnects++, 1) * 2000, 10000);
               reconnectTimer = setTimeout(() => void connect(), delay);
+            } else if (!pairingReady && !qrImage && reconnects < 2) {
+              reconnects++;
+              state = 'GENERATING';
+              reconnectTimer = setTimeout(() => void connect(), 400);
             } else {
               state = 'QR_EXPIRED';
               qrImage = null;
@@ -330,17 +350,60 @@ async function createBridge(deps = {}) {
           }
         }
       });
-    } catch (err) {
-      state = 'ERROR';
-      error = 'Unable to initialize WhatsApp. Check the bridge logs and network.';
-      console.error('[WhatsApp] Initialization failed:', err.message);
-      reconnectTimer = setTimeout(() => void connect(), 5000);
-    } finally { initializing = false; }
+      } catch (err) {
+        if (currentGeneration === generation) {
+          state = 'ERROR';
+          error = 'Unable to initialize WhatsApp. Check the bridge logs and network.';
+          console.error('[WhatsApp] Initialization failed:', err.message);
+          reconnectTimer = setTimeout(() => void connect(), 5000);
+        }
+      } finally {
+        initPromise = null;
+      }
+    })();
+    return initPromise;
+  }
+
+  async function resetAndConnect({ wipeAuth = false } = {}) {
+    clearTimeout(reconnectTimer);
+    ++generation;
+    const current = socket;
+    socket = null;
+    qrImage = null;
+    qrExpires = 0;
+    pairingReady = false;
+    state = 'GENERATING';
+    error = null;
+    if (current) {
+      try { current.end(undefined); } catch {}
+    }
+    if (initPromise) {
+      try { await initPromise; } catch {}
+    }
+    try {
+      const credsPath = path.join(authDir, 'creds.json');
+      let isRegistered = false;
+      let hasPairingData = false;
+      if (!wipeAuth && fs.existsSync(credsPath)) {
+        try {
+          const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+          isRegistered = !!credsData.registered || !!credsData.me;
+          hasPairingData = !!credsData.account || !!credsData.signalIdentities;
+        } catch {}
+      }
+      if ((wipeAuth || (!isRegistered && !hasPairingData)) && fs.existsSync(authDir)) {
+        fs.rmSync(authDir, { recursive: true, force: true });
+      }
+    } catch (rmErr) {
+      console.warn('[WhatsApp] Could not clean authDir:', rmErr.message);
+    }
+    reconnects = 0;
+    await connect();
   }
 
   app.get(['/', '/health', '/healthz', '/ping'], (_req, res) => res.json({ service: 'RepayX WhatsApp Bridge', status: 'online', connected: snapshot().connected }));
   app.get('/status', (_req, res) => {
-    if (!socket && !initializing && state !== 'CONNECTED' && fs.existsSync(authDir)) {
+    if (!socket && !initPromise && state !== 'CONNECTED' && fs.existsSync(authDir)) {
       void connect();
     }
     res.json(snapshot());
@@ -351,64 +414,18 @@ async function createBridge(deps = {}) {
     }
     const validQR = qrImage && qrExpires > Date.now();
     if (!validQR) {
-      clearTimeout(reconnectTimer);
-      ++generation;
-      const current = socket;
-      socket = null;
-      qrImage = null;
-      pairingReady = false;
-      state = 'GENERATING';
-      error = null;
-      if (current) {
-        try { current.end(undefined); } catch {}
-      }
-      try {
-        const credsPath = path.join(authDir, 'creds.json');
-        let isRegistered = false;
-        let hasPairingData = false;
-        if (fs.existsSync(credsPath)) {
-          try {
-            const credsData = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-            isRegistered = !!credsData.registered || !!credsData.me;
-            hasPairingData = !!credsData.account || !!credsData.signalIdentities;
-          } catch {}
-        }
-        if (!isRegistered && !hasPairingData && fs.existsSync(authDir)) {
-          fs.rmSync(authDir, { recursive: true, force: true });
-        }
-      } catch (rmErr) {
-        console.warn('[WhatsApp] Could not clean authDir:', rmErr.message);
-      }
-      reconnects = 0;
-      await connect();
+      await resetAndConnect({ wipeAuth: false });
     }
-    for (let i = 0; i < 40 && !qrImage && state !== 'CONNECTED' && state !== 'AUTHENTICATING'; i++) {
+    for (let i = 0; i < 48 && !qrImage && state !== 'CONNECTED' && state !== 'AUTHENTICATING' && state !== 'ERROR'; i++) {
       await wait(250);
     }
     res.json({ ...snapshot(), expires_in: snapshot().qr_expires_in });
   });
 
   app.post('/reconnect', async (_req, res) => {
-    clearTimeout(reconnectTimer);
-    ++generation;
-    const current = socket;
-    socket = null;
     user = null;
-    qrImage = null;
-    pairingReady = false;
-    state = 'GENERATING';
-    error = null;
-    if (current) {
-      try { current.end(undefined); } catch {}
-    }
-    try {
-      if (fs.existsSync(authDir)) {
-        fs.rmSync(authDir, { recursive: true, force: true });
-      }
-    } catch {}
-    reconnects = 0;
-    await connect();
-    for (let i = 0; i < 40 && !qrImage && state !== 'CONNECTED'; i++) {
+    await resetAndConnect({ wipeAuth: true });
+    for (let i = 0; i < 48 && !qrImage && state !== 'CONNECTED' && state !== 'ERROR'; i++) {
       await wait(250);
     }
     res.json(snapshot());
@@ -695,10 +712,14 @@ async function createBridge(deps = {}) {
 
   app.post('/disconnect', async (_req, res) => {
     clearTimeout(reconnectTimer); ++generation;
+    const wasConnected = state === 'CONNECTED';
     const current = socket;
-    socket = null; user = null; qrImage = null; pairingReady = false; state = 'DISCONNECTED';
+    socket = null; user = null; qrImage = null; qrExpires = 0; pairingReady = false; state = 'DISCONNECTED';
     try {
-      if (current) { await current.logout(); current.end(undefined); }
+      if (current) {
+        if (wasConnected) await current.logout();
+        current.end(undefined);
+      }
       if (fs.existsSync(authDir)) fs.renameSync(authDir, authDir + '.disconnected-' + Date.now());
       res.json({ success: true, status: state });
     } catch {
