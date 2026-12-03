@@ -14,8 +14,9 @@ import json
 import logging
 import sqlite3
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from services.omnichannel_adapters import (
     BaseChannelAdapter,
@@ -29,6 +30,8 @@ from services.omnichannel_ai import OmnichannelAIEngine
 from services.omnichannel_identity import CustomerIdentityService
 from services.omnichannel_models import (
     CREATE_OMNICHANNEL_TABLES_SQL,
+    AIAnalysisResult,
+    ChannelSendResult,
     ChannelType,
     CustomerProfileDTO,
     utc_now_iso,
@@ -36,17 +39,46 @@ from services.omnichannel_models import (
 
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_WHATSAPP_DB = ROOT / "backend/data/whatsapp.sqlite3"
+DEFAULT_AUTOMATION_DB = ROOT / "backend/data/automation.sqlite3"
 
 
 class OmnichannelService:
-    def __init__(self, db_path: Path | None = None, bridge_url: str = "http://127.0.0.1:8005"):
-        self.db_path = db_path or (ROOT / "backend/data/whatsapp.sqlite3")
-        self.identity_service = CustomerIdentityService(self.db_path)
-        self.ai_engine = OmnichannelAIEngine()
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        bridge_url: str = "http://127.0.0.1:8005",
+        automation_db_path: Path | None = None,
+        loan_emi_json: Path | None = None,
+        upi_vpa: str | None = None,
+        payment_link_base_url: str | None = None,
+        classifier_fn: Callable[..., Any] | None = None,
+        strict_provider: bool = False,
+        firm_threshold: int | None = None,
+    ):
+        self.db_path = db_path or DEFAULT_WHATSAPP_DB
+        if automation_db_path is not None:
+            self.automation_db_path = automation_db_path
+        elif db_path is not None and db_path != DEFAULT_WHATSAPP_DB:
+            self.automation_db_path = db_path.parent / "automation.sqlite3"
+        else:
+            self.automation_db_path = DEFAULT_AUTOMATION_DB
+
+        self.identity_service = CustomerIdentityService(
+            self.db_path,
+            automation_db_path=self.automation_db_path,
+            loan_emi_json=loan_emi_json,
+            upi_vpa=upi_vpa,
+            payment_link_base_url=payment_link_base_url,
+        )
+        self.ai_engine = OmnichannelAIEngine(
+            classifier_fn=classifier_fn,
+            firm_threshold=firm_threshold,
+        )
 
         # Initialize adapters
         self.adapters: dict[ChannelType, BaseChannelAdapter] = {
-            "WhatsApp": WhatsAppAdapter(bridge_url=bridge_url),
+            "WhatsApp": WhatsAppAdapter(bridge_url=bridge_url, strict_provider=strict_provider),
             "Email": EmailAdapter(),
             "SMS": SMSAdapter(),
         }
@@ -54,9 +86,44 @@ class OmnichannelService:
         # Initialize database tables
         self._init_db()
 
+    def _connect(self, path: Path | None = None) -> sqlite3.Connection:
+        conn = sqlite3.connect(path or self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
+        return conn
+
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            # Auto-migrate legacy omnichannel_messages columns before creating unique indexes on new columns
+            existing_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(omnichannel_messages)").fetchall()
+            }
+            if existing_cols:
+                if "qr_sent" not in existing_cols:
+                    conn.execute("ALTER TABLE omnichannel_messages ADD COLUMN qr_sent INTEGER DEFAULT 0")
+                if "idempotency_key" not in existing_cols:
+                    conn.execute("ALTER TABLE omnichannel_messages ADD COLUMN idempotency_key TEXT")
+                # Disambiguate legacy rows where sender JID or historical duplicates shared provider_message_id
+                conn.execute(
+                    """
+                    UPDATE omnichannel_messages
+                    SET provider_message_id = id
+                    WHERE direction = 'inbound'
+                      AND provider_message_id IS NOT NULL
+                      AND (
+                        provider_message_id LIKE '%@s.whatsapp.net'
+                        OR provider_message_id LIKE '%@lid'
+                        OR rowid NOT IN (
+                            SELECT MIN(rowid)
+                            FROM omnichannel_messages
+                            WHERE direction = 'inbound' AND provider_message_id IS NOT NULL
+                            GROUP BY channel, recipient, provider_message_id
+                        )
+                      )
+                    """
+                )
             conn.executescript(CREATE_OMNICHANNEL_TABLES_SQL)
             conn.commit()
         self._seed_initial_data_if_empty()
@@ -307,60 +374,157 @@ class OmnichannelService:
         subject: str | None = None,
         provider_message_id: str | None = None,
         thread_id: str | None = None,
+        message_timestamp: datetime | str | None = None,
     ) -> dict[str, Any]:
-        """Processes an inbound message from WhatsApp, Email, or SMS through the shared architecture."""
-        norm_channel: ChannelType = "WhatsApp" if channel.lower() == "whatsapp" else ("Email" if channel.lower() == "email" else "SMS")
+        """Processes an inbound message idempotently with durable deduplication and outbox dispatch."""
+        norm_channel: ChannelType = (
+            "WhatsApp" if channel.lower() == "whatsapp" else ("Email" if channel.lower() == "email" else "SMS")
+        )
         adapter = self.adapters[norm_channel]
         norm_sender = adapter.normalize_recipient(sender)
+        account_scope = (
+            adapter.normalize_recipient(recipient)
+            if recipient
+            else ("recovery@repayx.ai" if norm_channel == "Email" else ("REPAYX" if norm_channel == "SMS" else "+918650629360"))
+        )
         now_ts = utc_now_iso()
+        in_msg_id = f"MSG_{uuid.uuid4().hex[:10]}"
+        explicit_pid = str(provider_message_id).strip() if provider_message_id and str(provider_message_id).strip() else ""
+        dedup_pid = explicit_pid or in_msg_id
 
-        # Step 1: Customer Identification
-        customer = self.identity_service.resolve_customer(norm_channel, norm_sender)
+        # Step 0: Durable atomic deduplication claim scoped by (channel, account_scope, provider_message_id)
+        claim_id: int | None = None
+        if explicit_pid:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO inbound_dedup_claims (
+                            channel, account_scope, provider_message_id, sender, inbound_msg_id,
+                            status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, 'processing', ?, ?)
+                        """,
+                        (norm_channel, account_scope, explicit_pid, norm_sender, in_msg_id, now_ts, now_ts),
+                    )
+                    claim_id = cur.lastrowid
+                    conn.commit()
+                except sqlite3.IntegrityError:
+                    conn.rollback()
+                    existing = conn.execute(
+                        """
+                        SELECT * FROM inbound_dedup_claims
+                        WHERE channel = ? AND account_scope = ? AND provider_message_id = ?
+                        """,
+                        (norm_channel, account_scope, explicit_pid),
+                    ).fetchone()
+                    return {
+                        "success": True,
+                        "duplicate": True,
+                        "channel": norm_channel,
+                        "provider_message_id": explicit_pid,
+                        "intent": existing["intent"] if existing else None,
+                        "ai_replied": False,
+                        "reply_text": None,
+                        "claim_status": existing["status"] if existing else "completed",
+                    }
 
-        # Store channel identity if not present
+        # Parse reference timestamp
+        ref_dt: datetime | None = None
+        if isinstance(message_timestamp, datetime):
+            ref_dt = message_timestamp if message_timestamp.tzinfo else message_timestamp.replace(tzinfo=timezone.utc)
+        elif isinstance(message_timestamp, str) and message_timestamp.strip():
+            try:
+                parsed_dt = datetime.fromisoformat(message_timestamp.replace("Z", "+00:00"))
+                ref_dt = parsed_dt if parsed_dt.tzinfo else parsed_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                ref_dt = None
+
+        # Step 1: Customer Identification (single verified source of truth)
+        customer = self.identity_service.resolve_customer(norm_channel, norm_sender, now=ref_dt)
         self.identity_service.record_channel_identity(customer.customer_id, norm_channel, norm_sender)
 
         # Step 2: Load or create conversation
         conversation = self._get_or_create_conversation(customer, norm_channel, content, now_ts)
         conv_id = conversation["id"]
 
-        # Step 3: Record inbound message
-        in_msg_id = f"MSG_{uuid.uuid4().hex[:10]}"
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                """
-                INSERT INTO omnichannel_messages (
-                    id, conversation_id, customer_id, channel, direction, sender,
-                    recipient, subject, content, provider_message_id, status, thread_id, created_at
-                ) VALUES (?, ?, ?, ?, 'inbound', ?, ?, ?, ?, ?, 'received', ?, ?)
-                """,
-                (
-                    in_msg_id,
-                    conv_id,
-                    customer.customer_id,
-                    norm_channel,
-                    norm_sender,
-                    recipient or ("recovery@repayx.ai" if norm_channel == "Email" else "+918650629360"),
-                    subject,
-                    content,
-                    provider_message_id or in_msg_id,
-                    thread_id,
-                    now_ts,
-                ),
-            )
-            conn.commit()
+        # Step 3: Record inbound message (enforces unique index on (channel, recipient, provider_message_id))
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO omnichannel_messages (
+                        id, conversation_id, customer_id, channel, direction, sender,
+                        recipient, subject, content, provider_message_id, status, thread_id, created_at
+                    ) VALUES (?, ?, ?, ?, 'inbound', ?, ?, ?, ?, ?, 'received', ?, ?)
+                    """,
+                    (
+                        in_msg_id,
+                        conv_id,
+                        customer.customer_id,
+                        norm_channel,
+                        norm_sender,
+                        account_scope,
+                        subject,
+                        content,
+                        dedup_pid,
+                        thread_id,
+                        now_ts,
+                    ),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return {
+                    "success": True,
+                    "duplicate": True,
+                    "conversation_id": conv_id,
+                    "channel": norm_channel,
+                    "provider_message_id": dedup_pid,
+                    "ai_replied": False,
+                    "reply_text": None,
+                }
 
-        # Step 4: AI Engine Analysis & Grounding
+        # Step 4: AI Engine Analysis & Verified History Grounding
         history = self._get_conversation_messages(conv_id, limit=6)
-        ai_result = self.ai_engine.analyze(customer, norm_channel, content, conversation_history=history)
+        policy_threshold = self._read_firm_threshold_from_automation_db()
+        ai_result = self.ai_engine.analyze(
+            customer,
+            norm_channel,
+            content,
+            conversation_history=history,
+            message_timestamp=ref_dt or message_timestamp,
+            firm_threshold=policy_threshold,
+        )
 
-        # Update message with detected intent
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute("UPDATE omnichannel_messages SET intent = ? WHERE id = ?", (ai_result.detected_intent, in_msg_id))
             conn.commit()
 
-        # Step 5: Safety & Business Rules Enforcement
-        # Rule A: Opt-out handling
+        # Step 5: Sync durable state updates (opt-out, commitments, holds, follow-up verification tasks)
+        commitment_id = self._sync_automation_effects(
+            customer=customer,
+            channel=norm_channel,
+            sender=norm_sender,
+            content=content,
+            ai_result=ai_result,
+            ref_dt=ref_dt or datetime.now(timezone.utc),
+            in_msg_id=in_msg_id,
+        )
+
+        # Only confirm automated reminders are paused if the reminder flow actually recorded & paused for this commitment
+        if ai_result.commitment_action == "save" and ai_result.promised_timeline:
+            threshold_used = policy_threshold or self.ai_engine.firm_threshold
+            ai_result.reminders_paused_by_action = commitment_id is not None
+            ai_result.suggested_reply = self.ai_engine._format_promise_reply(
+                customer,
+                norm_channel,
+                ai_result.promised_timeline,
+                ai_result.language,
+                is_firm=(customer.missed_commitments_count >= threshold_used),
+                reminders_paused=ai_result.reminders_paused_by_action,
+            )
+
         if ai_result.is_opt_out:
             self.identity_service.register_opt_out(
                 customer_id=customer.customer_id,
@@ -369,63 +533,72 @@ class OmnichannelService:
                 reason="USER_REQUEST_STOP",
             )
 
-        # Rule B: Check if customer resubscribed
         if content.strip().upper() in ("START", "UNSTOP", "RESUBSCRIBE"):
             self.identity_service.remove_opt_out(norm_channel, norm_sender)
 
-        # Rule C: Human Handoff evaluation
-        should_handoff = conversation["human_handoff"] or ai_result.trigger_human_handoff
+        should_handoff = bool(conversation["human_handoff"]) or ai_result.trigger_human_handoff
         handoff_reason = conversation["handoff_reason"] or ai_result.handoff_reason
 
-        # Step 6: Dispatch AI Outbound Reply if AI is active
+        # Step 6: Dispatch single AI reply via durable Outbox if enabled and not suppressed
         ai_reply_sent = False
         reply_content = ai_result.suggested_reply
-        out_msg_id = None
+        outbox_status = "skipped"
+        outbox_key = f"auto:{norm_channel}:{account_scope}:{dedup_pid}"
+        qr_sent = False
 
-        # Check if channel is currently opted out (unless this is the final opt-out ack)
         is_opted_out = self.identity_service.is_opted_out(norm_channel, norm_sender)
-        can_send_ai_reply = conversation["ai_enabled"] and (not is_opted_out or ai_result.is_opt_out)
+        can_send_ai_reply = bool(conversation["ai_enabled"]) and (not is_opted_out or ai_result.is_opt_out)
 
         if can_send_ai_reply:
-            # Send message via the SAME channel adapter
             reply_subject = f"Re: {subject}" if subject else f"Re: RepayX Account #{customer.loan_id}"
-            send_res = adapter.send_message(
+            send_qr = bool(
+                ai_result.qr_requested
+                and not ai_result.suppress_payment_demands
+                and customer.payment_verified
+                and customer.upi_uri
+                and norm_channel == "WhatsApp"
+            )
+            dispatch_res = self._dispatch_via_outbox(
+                idempotency_key=outbox_key,
+                channel=norm_channel,
+                account_scope=account_scope,
+                conversation_id=conv_id,
+                customer_id=customer.customer_id,
                 recipient=norm_sender,
+                inbound_claim_id=claim_id,
                 content=reply_content,
                 subject=reply_subject,
-                metadata={"in_reply_to": thread_id or provider_message_id},
+                send_qr=send_qr,
+                upi_uri=customer.upi_uri if send_qr else None,
+                thread_id=thread_id or explicit_pid or in_msg_id,
+                intent=ai_result.detected_intent,
+                amount=customer.emi_left_to_repay if customer.payment_verified else None,
             )
+            outbox_status = dispatch_res["outbox_status"]
+            ai_reply_sent = dispatch_res["sent"]
+            qr_sent = dispatch_res["qr_sent"]
 
-            out_msg_id = f"MSG_{uuid.uuid4().hex[:10]}"
-            with sqlite3.connect(self.db_path) as conn:
+        # Update claim & conversation state
+        final_ts = utc_now_iso()
+        with self._connect() as conn:
+            if claim_id is not None:
+                claim_status = "completed" if ai_reply_sent or not can_send_ai_reply else outbox_status
                 conn.execute(
                     """
-                    INSERT INTO omnichannel_messages (
-                        id, conversation_id, customer_id, channel, direction, sender,
-                        recipient, subject, content, provider_message_id, status, error,
-                        ai_generated, thread_id, created_at
-                    ) VALUES (?, ?, ?, ?, 'outbound', 'ai', ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    UPDATE inbound_dedup_claims
+                    SET status = ?, outbox_id = ?, reply_text = ?, intent = ?, commitment_id = ?, updated_at = ?
+                    WHERE id = ?
                     """,
                     (
-                        out_msg_id,
-                        conv_id,
-                        customer.customer_id,
-                        norm_channel,
-                        norm_sender,
-                        reply_subject,
-                        reply_content,
-                        send_res.provider_message_id,
-                        send_res.status,
-                        send_res.error,
-                        thread_id or provider_message_id,
-                        utc_now_iso(),
+                        claim_status,
+                        outbox_key if can_send_ai_reply else None,
+                        reply_content if ai_reply_sent else None,
+                        ai_result.detected_intent,
+                        commitment_id,
+                        final_ts,
+                        claim_id,
                     ),
                 )
-                conn.commit()
-            ai_reply_sent = True
-
-        # Update conversation status
-        with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE conversations SET
@@ -442,14 +615,14 @@ class OmnichannelService:
                 """,
                 (
                     reply_content if ai_reply_sent else content,
-                    utc_now_iso(),
+                    final_ts,
                     norm_channel,
                     ai_result.detected_intent,
                     1 if ai_result.payment_promise else 0,
                     ai_result.promised_timeline,
                     1 if should_handoff else 0,
                     handoff_reason,
-                    utc_now_iso(),
+                    final_ts,
                     conv_id,
                 ),
             )
@@ -457,6 +630,7 @@ class OmnichannelService:
 
         return {
             "success": True,
+            "duplicate": False,
             "conversation_id": conv_id,
             "channel": norm_channel,
             "customer": {
@@ -464,14 +638,496 @@ class OmnichannelService:
                 "name": customer.name,
                 "loan_id": customer.loan_id,
                 "unpaid_amount": customer.emi_left_to_repay,
+                "installment_amount": customer.installment_amount,
+                "overdue_balance": customer.overdue_balance,
+                "payment_verified": customer.payment_verified,
             },
             "intent": ai_result.detected_intent,
+            "sentiment": ai_result.sentiment,
+            "confidence": ai_result.confidence,
+            "language": ai_result.language,
             "ai_replied": ai_reply_sent,
             "reply_text": reply_content if ai_reply_sent else None,
+            "outbox_key": outbox_key if can_send_ai_reply else None,
+            "outbox_status": outbox_status,
+            "qr_sent": qr_sent,
+            "commitment_id": commitment_id,
+            "promised_date": ai_result.promised_date_iso,
             "human_handoff": should_handoff,
             "handoff_reason": handoff_reason,
             "opt_out": ai_result.is_opt_out,
         }
+
+    def _dispatch_via_outbox(
+        self,
+        *,
+        idempotency_key: str,
+        channel: ChannelType,
+        account_scope: str,
+        conversation_id: str,
+        customer_id: str,
+        recipient: str,
+        inbound_claim_id: int | None,
+        content: str,
+        subject: str | None,
+        send_qr: bool,
+        upi_uri: str | None,
+        thread_id: str | None,
+        intent: str | None = None,
+        amount: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically create an outbox record and send at most once via adapter."""
+        now_ts = utc_now_iso()
+        adapter = self.adapters[channel]
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM omnichannel_outbox WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing:
+                st = existing["status"]
+                if st in ("sent", "delivered"):
+                    conn.rollback()
+                    return {"sent": False, "already_sent": True, "outbox_status": st, "qr_sent": bool(existing["send_qr"])}
+                if st in ("uncertain", "review_required", "sending"):
+                    conn.rollback()
+                    return {"sent": False, "already_sent": False, "outbox_status": st, "qr_sent": False}
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO omnichannel_outbox (
+                    idempotency_key, channel, account_scope, conversation_id, customer_id,
+                    recipient, inbound_claim_id, content, send_qr, upi_uri, status,
+                    attempts, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, ?)
+                """,
+                (
+                    idempotency_key,
+                    channel,
+                    account_scope,
+                    conversation_id,
+                    customer_id,
+                    recipient,
+                    inbound_claim_id,
+                    content,
+                    1 if send_qr else 0,
+                    upi_uri,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+            conn.commit()
+
+        send_res = adapter.send_message(
+            recipient=recipient,
+            content=content,
+            subject=subject,
+            metadata={
+                "in_reply_to": thread_id,
+                "idempotency_key": idempotency_key,
+                "send_qr": send_qr,
+                "upi_uri": upi_uri,
+                "amount": amount,
+            },
+        )
+        return self._record_outbox_outcome(
+            idempotency_key=idempotency_key,
+            channel=channel,
+            conversation_id=conversation_id,
+            customer_id=customer_id,
+            recipient=recipient,
+            subject=subject,
+            content=content,
+            send_qr=send_qr,
+            thread_id=thread_id,
+            send_res=send_res,
+            intent=intent,
+        )
+
+    def _record_outbox_outcome(
+        self,
+        *,
+        idempotency_key: str,
+        channel: ChannelType,
+        conversation_id: str,
+        customer_id: str,
+        recipient: str,
+        subject: str | None,
+        content: str,
+        send_qr: bool,
+        thread_id: str | None,
+        send_res: ChannelSendResult,
+        intent: str | None = None,
+    ) -> dict[str, Any]:
+        done_ts = utc_now_iso()
+        if send_res.success:
+            out_msg_id = f"MSG_{uuid.uuid4().hex[:10]}"
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE omnichannel_outbox
+                    SET status = ?, provider_message_id = ?, error = NULL, updated_at = ?
+                    WHERE idempotency_key = ?
+                    """,
+                    (send_res.status, send_res.provider_message_id, done_ts, idempotency_key),
+                )
+                already = conn.execute(
+                    "SELECT id FROM omnichannel_messages WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if not already:
+                    conn.execute(
+                        """
+                        INSERT INTO omnichannel_messages (
+                            id, conversation_id, customer_id, channel, direction, sender,
+                            recipient, subject, content, provider_message_id, status, error,
+                            intent, ai_generated, thread_id, qr_sent, idempotency_key, created_at
+                        ) VALUES (?, ?, ?, ?, 'outbound', 'ai', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                        """,
+                        (
+                            out_msg_id,
+                            conversation_id,
+                            customer_id,
+                            channel,
+                            recipient,
+                            subject,
+                            content,
+                            send_res.provider_message_id,
+                            send_res.status,
+                            send_res.error,
+                            intent,
+                            thread_id,
+                            1 if send_qr else 0,
+                            idempotency_key,
+                            done_ts,
+                        ),
+                    )
+                conn.commit()
+            return {"sent": True, "outbox_status": send_res.status, "qr_sent": send_qr}
+
+        next_status = "uncertain" if send_res.status == "uncertain" else "failed"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE omnichannel_outbox
+                SET status = ?, error = ?, updated_at = ?
+                WHERE idempotency_key = ?
+                """,
+                (next_status, send_res.error, done_ts, idempotency_key),
+            )
+            conn.commit()
+        return {"sent": False, "outbox_status": next_status, "qr_sent": False}
+
+    def reconcile_or_retry_outbox(self, idempotency_key: str) -> dict[str, Any]:
+        """Reconciles an uncertain or failed outbox entry with the provider before resending."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM omnichannel_outbox WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if not row:
+                return {"success": False, "action": "not_found"}
+            status = row["status"]
+            if status in ("sent", "delivered"):
+                return {"success": True, "action": "already_sent", "status": status, "provider_message_id": row["provider_message_id"]}
+            if status == "review_required":
+                return {"success": False, "action": "review_required", "status": status, "error": row["error"]}
+
+        channel: ChannelType = row["channel"]
+        adapter = self.adapters[channel]
+        recipient = row["recipient"]
+
+        # Step 1: When outcome was uncertain, reconcile with provider FIRST
+        if status == "uncertain":
+            recon = adapter.reconcile_send(idempotency_key=idempotency_key, recipient=recipient)
+            if recon is not None and recon.success:
+                self._record_outbox_outcome(
+                    idempotency_key=idempotency_key,
+                    channel=channel,
+                    conversation_id=row["conversation_id"],
+                    customer_id=row["customer_id"],
+                    recipient=recipient,
+                    subject=None,
+                    content=row["content"],
+                    send_qr=bool(row["send_qr"]),
+                    thread_id=None,
+                    send_res=recon,
+                )
+                return {
+                    "success": True,
+                    "action": "reconciled_as_sent",
+                    "status": recon.status,
+                    "provider_message_id": recon.provider_message_id,
+                }
+            if recon is None:
+                # Acceptance remains uncertain; flag for review instead of creating duplicate customer messages
+                now_ts = utc_now_iso()
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE omnichannel_outbox SET status = 'review_required', updated_at = ? WHERE idempotency_key = ?",
+                        (now_ts, idempotency_key),
+                    )
+                    conn.commit()
+                self._create_automation_task(
+                    customer_id=row["customer_id"],
+                    kind="manual_send_review",
+                    priority="high",
+                    reason=f"WhatsApp reply outcome uncertain for {idempotency_key}; verify delivery before resending",
+                )
+                return {"success": False, "action": "flagged_for_review", "status": "review_required"}
+
+        # Step 2: Provider confirmed message was NOT accepted/sent -> safe bounded retry
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE omnichannel_outbox SET status = 'sending', attempts = attempts + 1, updated_at = ? WHERE idempotency_key = ?",
+                (utc_now_iso(), idempotency_key),
+            )
+            conn.commit()
+
+        retry_res = adapter.send_message(
+            recipient=recipient,
+            content=row["content"],
+            metadata={
+                "idempotency_key": idempotency_key,
+                "send_qr": bool(row["send_qr"]),
+                "upi_uri": row["upi_uri"],
+            },
+        )
+        outcome = self._record_outbox_outcome(
+            idempotency_key=idempotency_key,
+            channel=channel,
+            conversation_id=row["conversation_id"],
+            customer_id=row["customer_id"],
+            recipient=recipient,
+            subject=None,
+            content=row["content"],
+            send_qr=bool(row["send_qr"]),
+            thread_id=None,
+            send_res=retry_res,
+        )
+        if not outcome["sent"]:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE omnichannel_outbox SET status = 'review_required', updated_at = ? WHERE idempotency_key = ?",
+                    (utc_now_iso(), idempotency_key),
+                )
+                conn.commit()
+            return {"success": False, "action": "flagged_for_review", "status": "review_required"}
+        return {"success": True, "action": "retried_and_sent", "status": outcome["outbox_status"]}
+
+    def record_delivery_status(
+        self,
+        channel: str,
+        provider_message_id: str,
+        status: str,
+        error: str | None = None,
+    ) -> bool:
+        """Records provider delivery status updates without creating inbound customer replies."""
+        if not provider_message_id or not status:
+            return False
+        norm_status = status.strip().lower()
+        if norm_status not in ("sent", "delivered", "read", "failed"):
+            return False
+        now_ts = utc_now_iso()
+        with self._connect() as conn:
+            cur1 = conn.execute(
+                "UPDATE omnichannel_messages SET status = ?, error = COALESCE(?, error) WHERE provider_message_id = ?",
+                (norm_status, error, provider_message_id),
+            )
+            cur2 = conn.execute(
+                "UPDATE omnichannel_outbox SET status = ?, error = COALESCE(?, error), updated_at = ? WHERE provider_message_id = ?",
+                (norm_status, error, now_ts, provider_message_id),
+            )
+            conn.commit()
+            return (cur1.rowcount + cur2.rowcount) > 0
+
+    def _read_firm_threshold_from_automation_db(self) -> int | None:
+        if not self.automation_db_path or not self.automation_db_path.exists():
+            return None
+        try:
+            with sqlite3.connect(self.automation_db_path, timeout=10.0) as conn:
+                has_tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='automation_settings'"
+                ).fetchone()
+                if not has_tbl:
+                    return None
+                row = conn.execute(
+                    "SELECT value_json FROM automation_settings WHERE key = 'reminder_policy'"
+                ).fetchone()
+                if row:
+                    data = json.loads(row[0])
+                    if isinstance(data, dict) and data.get("missed_commitment_firm_threshold"):
+                        return max(1, int(data["missed_commitment_firm_threshold"]))
+        except Exception:
+            pass
+        return None
+
+    def _create_automation_task(self, *, customer_id: str, kind: str, priority: str, reason: str) -> None:
+        if not self.automation_db_path or not self.automation_db_path.exists():
+            return
+        try:
+            with sqlite3.connect(self.automation_db_path, timeout=10.0) as conn:
+                has_tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='followup_tasks'"
+                ).fetchone()
+                if not has_tbl:
+                    return
+                conn.execute(
+                    """
+                    INSERT INTO followup_tasks (customer_id, loan_id, emi_id, kind, priority, status, reason, created_at)
+                    VALUES (?, NULL, NULL, ?, ?, 'open', ?, ?)
+                    """,
+                    (customer_id, kind, priority, reason, utc_now_iso()),
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.debug("Could not write followup_task to automation DB: %s", exc)
+
+    def _sync_automation_effects(
+        self,
+        *,
+        customer: CustomerProfileDTO,
+        channel: ChannelType,
+        sender: str,
+        content: str,
+        ai_result: AIAnalysisResult,
+        ref_dt: datetime,
+        in_msg_id: str,
+    ) -> int | None:
+        """Applies verified commitments, holds, and verification follow-up tasks inside automation DB."""
+        if not self.automation_db_path or not self.automation_db_path.exists():
+            return None
+        commitment_id: int | None = None
+        try:
+            from automation.config import AutomationConfig
+            from automation.policy_settings import defaults_from_config
+            from automation.scheduler import reconcile_customer
+            from automation.util import iso
+
+            now_s = iso(ref_dt)
+            with sqlite3.connect(self.automation_db_path, timeout=15.0) as conn:
+                conn.row_factory = sqlite3.Row
+                has_commits = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='payment_commitments'"
+                ).fetchone()
+                if not has_commits:
+                    return None
+                has_cust = conn.execute(
+                    "SELECT 1 FROM customers WHERE customer_id = ?",
+                    (customer.customer_id,),
+                ).fetchone()
+                if not has_cust:
+                    return None
+
+                if ai_result.commitment_action == "save" and ai_result.promised_date_iso:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO payment_commitments (
+                            customer_id, emi_id, promised_date, raw_text, communication_id, status, created_at
+                        ) VALUES (?, ?, ?, ?, NULL, 'open', ?)
+                        """,
+                        (customer.customer_id, customer.emi_id, ai_result.promised_date_iso, content[:500], now_s),
+                    )
+                    commitment_id = cur.lastrowid
+                    due_on = (datetime.fromisoformat(ai_result.promised_date_iso).date() + timedelta(days=1)).isoformat()
+                    conn.execute(
+                        """
+                        INSERT INTO followup_tasks (customer_id, loan_id, emi_id, kind, priority, status, reason, due_at, created_at)
+                        VALUES (?, ?, ?, 'check_commitment', 'normal', 'open', ?, ?, ?)
+                        """,
+                        (
+                            customer.customer_id,
+                            customer.loan_id,
+                            customer.emi_id,
+                            f"WhatsApp commitment to pay on {ai_result.promised_date_iso}",
+                            due_on,
+                            now_s,
+                        ),
+                    )
+                    policy = defaults_from_config(AutomationConfig())
+                    reconcile_customer(conn, customer.customer_id, policy, ref_dt, "system")
+
+                elif ai_result.detected_intent in ("DISPUTE_OR_COMPLAINT", "WRONG_RECIPIENT"):
+                    hold_val = "wrong_recipient" if ai_result.detected_intent == "WRONG_RECIPIENT" else "dispute"
+                    conn.execute(
+                        "UPDATE customers SET reminders_on_hold = 1, hold_reason = ?, updated_at = ? WHERE customer_id = ?",
+                        (hold_val, now_s, customer.customer_id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO followup_tasks (customer_id, loan_id, emi_id, kind, priority, status, reason, created_at)
+                        VALUES (?, ?, ?, ?, 'high', 'open', ?, ?)
+                        """,
+                        (
+                            customer.customer_id,
+                            customer.loan_id,
+                            customer.emi_id,
+                            hold_val,
+                            f"WhatsApp inbound ({in_msg_id}): {content[:180]}",
+                            now_s,
+                        ),
+                    )
+                    policy = defaults_from_config(AutomationConfig())
+                    reconcile_customer(conn, customer.customer_id, policy, ref_dt, "system")
+
+                elif ai_result.detected_intent == "ALREADY_PAID":
+                    conn.execute(
+                        """
+                        UPDATE emis SET payment_claim_pending = 1, updated_at = ?
+                        WHERE customer_id = ? AND payment_status IN ('pending', 'overdue', 'partially_paid')
+                        """,
+                        (now_s, customer.customer_id),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO followup_tasks (customer_id, loan_id, emi_id, kind, priority, status, reason, created_at)
+                        VALUES (?, ?, ?, 'verify_payment', 'high', 'open', ?, ?)
+                        """,
+                        (
+                            customer.customer_id,
+                            customer.loan_id,
+                            customer.emi_id,
+                            f"Customer claims already paid via WhatsApp ({in_msg_id})",
+                            now_s,
+                        ),
+                    )
+                    policy = defaults_from_config(AutomationConfig())
+                    reconcile_customer(conn, customer.customer_id, policy, ref_dt, "system")
+
+                elif ai_result.detected_intent == "FINANCIAL_HARDSHIP":
+                    conn.execute(
+                        """
+                        INSERT INTO followup_tasks (customer_id, loan_id, emi_id, kind, priority, status, reason, created_at)
+                        VALUES (?, ?, ?, 'hardship', 'high', 'open', ?, ?)
+                        """,
+                        (
+                            customer.customer_id,
+                            customer.loan_id,
+                            customer.emi_id,
+                            f"Customer reported financial hardship via {channel}",
+                            now_s,
+                        ),
+                    )
+
+                elif ai_result.needs_verification_review:
+                    conn.execute(
+                        """
+                        INSERT INTO followup_tasks (customer_id, loan_id, emi_id, kind, priority, status, reason, created_at)
+                        VALUES (?, ?, ?, 'manual_payment_verification', 'high', 'open', ?, ?)
+                        """,
+                        (
+                            customer.customer_id,
+                            customer.loan_id,
+                            customer.emi_id,
+                            ai_result.review_reason or "Unverified or inconsistent payment details",
+                            now_s,
+                        ),
+                    )
+
+                conn.commit()
+        except Exception as exc:
+            logger.debug("Error syncing automation effects: %s", exc)
+        return commitment_id
 
     # ---------------- Manager Actions ----------------
 
@@ -774,6 +1430,15 @@ class OmnichannelService:
         }
 
         intent = conv.get("detected_intent") or "GENERAL_QUERY"
+        verified_cust = self.identity_service._lookup_in_datasets(cid)
+        if verified_cust and verified_cust.payment_verified and verified_cust.emi_left_to_repay > 0:
+            suggested_resp = (
+                f"Hello {conv['customer_name']}, your verified overdue balance on Loan #{verified_cust.loan_id} "
+                f"is ₹{verified_cust.emi_left_to_repay:,.2f}. Verified link: {verified_cust.payment_link}"
+            )
+        else:
+            suggested_resp = f"Hello {conv['customer_name']}, please let us know how we can assist with your account."
+
         return {
             "id": conv["id"],
             "loanId": conv["loan_id"],
@@ -805,7 +1470,7 @@ class OmnichannelService:
                     "chunkId": "CHUNK-OMNI-001",
                     "relevanceScore": 95,
                 },
-                "aiSuggestedResponse": f"Hello {conv['customer_name']}, your pending balance is ₹50,000. Pay securely using UPI, Card or NetBanking: https://rzp.io/i/plink_{conv['customer_id']}",
+                "aiSuggestedResponse": suggested_resp,
                 "requiresManagerApproval": bool(conv.get("human_handoff", 0)),
                 "attemptCount": 1,
             },

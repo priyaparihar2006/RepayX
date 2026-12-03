@@ -106,6 +106,11 @@ class AutomationConfig:
     provider_rate_per_second: float = field(
         default_factory=lambda: float(_env("PROVIDER_RATE_PER_SECOND", "5") or 5)
     )
+    # Number of verified distinct missed payment commitments after which automated replies use a firm, direct tone.
+    missed_commitment_firm_threshold: int = field(
+        default_factory=lambda: max(1, _env_int("MISSED_COMMITMENT_FIRM_THRESHOLD", 2))
+    )
+    upi_vpa: str = field(default_factory=lambda: _env("REPAYX_UPI_VPA", ""))
 
     # Imports
     import_max_bytes: int = field(default_factory=lambda: _env_int("IMPORT_MAX_BYTES", 5 * 1024 * 1024))

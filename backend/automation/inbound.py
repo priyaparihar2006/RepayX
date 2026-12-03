@@ -166,23 +166,32 @@ def handle_inbound(
                  f"representative will contact you to discuss it.{help_line}")
     elif intent == "PROMISE_TO_PAY":
         promised = extract_promise_date(text, today)
-        conn.execute(
-            """INSERT INTO payment_commitments (customer_id, emi_id, promised_date, raw_text, communication_id,
-                   created_at) VALUES (?, ?, ?, ?, ?, ?)""",
-            (cid, emi_id, promised.isoformat() if promised else None, text[:500], comm_id, iso(now)))
-        follow_on = (promised or today) + timedelta(days=1)
-        _task(conn, cid, loan_id, emi_id, "check_commitment", "normal",
-              f"Customer committed to pay{' on ' + promised.isoformat() if promised else ''}",
-              comm_id, now, due_at=follow_on.isoformat())
-        actions += ["commitment_recorded", "followup:check_commitment"]
-        if emi is not None:
-            amount = format_inr(max(Decimal("0"), Decimal(emi["emi_amount"]) - Decimal(emi["amount_paid"])))
-            when = f" on {promised.strftime('%d %b %Y')}" if promised else ""
-            reply = f"Thank you, {name}. We have noted that you plan to pay {amount} for loan {loan_id}{when}."
-            link = payment_link(config, loan_id)
-            if link:
-                reply += f" You can pay here: {link}"
-            reply += help_line
+        if promised is not None and promised >= today:
+            conn.execute(
+                """INSERT INTO payment_commitments (customer_id, emi_id, promised_date, raw_text, communication_id,
+                       created_at) VALUES (?, ?, ?, ?, ?, ?)""",
+                (cid, emi_id, promised.isoformat(), text[:500], comm_id, iso(now)))
+            reconcile_customer(conn, cid, policy, now, "system")
+            follow_on = promised + timedelta(days=1)
+            _task(conn, cid, loan_id, emi_id, "check_commitment", "normal",
+                  f"Customer committed to pay on {promised.isoformat()}",
+                  comm_id, now, due_at=follow_on.isoformat())
+            actions += ["commitment_recorded", "followup:check_commitment"]
+            if emi is not None:
+                amount = format_inr(max(Decimal("0"), Decimal(emi["emi_amount"]) - Decimal(emi["amount_paid"])))
+                when = f" on {promised.strftime('%d %b %Y')}"
+                reply = (f"Thank you, {name}. We have noted that you plan to pay {amount} for loan {loan_id}{when} "
+                         "and paused automated reminders until then.")
+                link = payment_link(config, loan_id)
+                if link:
+                    reply += f" You can pay here: {link}"
+                reply += help_line
+        else:
+            _task(conn, cid, loan_id, emi_id, "clarify_commitment", "normal",
+                  "Customer promised to pay but date was ambiguous or in the past", comm_id, now)
+            actions.append("followup:clarify_commitment")
+            reply = (f"Thank you, {name}. Could you please share the exact upcoming date when you expect "
+                     f"to complete the payment for loan {loan_id}?{help_line}")
     elif intent in ("PAYMENT_DETAILS", "BALANCE"):
         if emi is not None:
             outstanding = max(Decimal("0"), Decimal(emi["emi_amount"]) - Decimal(emi["amount_paid"]))

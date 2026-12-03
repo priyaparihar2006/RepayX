@@ -85,14 +85,14 @@ def test_scenario_03_inbound_sms_identification(temp_omni_service: OmnichannelSe
 def test_scenario_04_ai_whatsapp_accurate_balance(temp_omni_service: OmnichannelService):
     res = temp_omni_service.handle_inbound_message(
         channel="WhatsApp",
-        sender="+917060200849",  # Nancy
+        sender="+919105830551",  # Sid (active overdue record in users_loan_emi_data.json)
         content="How much balance is left on my loan?",
     )
     assert res["success"] is True
     assert res["ai_replied"] is True
     reply = res["reply_text"]
-    assert "Remaining Overdue Balance:" in reply or "₹63,502.51" in reply or "Balance" in reply
-    assert "https://pay.repayx.ai/inv/" in reply
+    assert "Remaining Overdue Balance:" in reply and "₹42,750.00" in reply
+    assert "https://pay.repayx.ai/inv/385058" in reply
 
 
 # Scenario 5: AI auto-reply on Email preserving thread/subject

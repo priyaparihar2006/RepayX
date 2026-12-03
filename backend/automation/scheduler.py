@@ -92,6 +92,28 @@ def reconcile_emi(
     if emi["channel_strategy"]:
         policy = policy.model_copy(update={"channel_strategy": emi["channel_strategy"]})
     snap = snapshot_from_rows(emi, customer)
+    today_local = now.astimezone(ZoneInfo(snap.timezone)).date().isoformat()
+
+    # Reconcile payment commitments against current EMI state:
+    # - If EMI is paid (or remaining <= 0), mark open commitments kept.
+    # - If commitment promised_date has passed without payment, mark it broken.
+    # - If an open future/today commitment exists, pause automated reminders until after promised_date.
+    remaining = max(Decimal("0"), snap.emi_amount - snap.amount_paid)
+    if snap.payment_status == "paid" or remaining <= 0:
+        conn.execute(
+            """UPDATE payment_commitments SET status = 'kept'
+               WHERE status = 'open' AND (emi_id = ? OR (emi_id IS NULL AND customer_id = ?))""",
+            (emi_id, emi["customer_id"]),
+        )
+    else:
+        conn.execute(
+            """UPDATE payment_commitments SET status = 'broken'
+               WHERE status = 'open'
+                 AND (emi_id = ? OR (emi_id IS NULL AND customer_id = ?))
+                 AND promised_date IS NOT NULL
+                 AND promised_date < ?""",
+            (emi_id, emi["customer_id"], today_local),
+        )
 
     stop_reason = ineligibility_reason(snap)
     if stop_reason is None and customer["reminders_on_hold"]:
@@ -100,6 +122,18 @@ def reconcile_emi(
         esc = conn.execute("SELECT id FROM escalation_cases WHERE emi_id = ? AND status IN ('open', 'under_review')", (emi_id,)).fetchone()
         if esc:
             stop_reason = "case_escalated"
+    if stop_reason is None:
+        active_commit = conn.execute(
+            """SELECT id FROM payment_commitments
+               WHERE status = 'open'
+                 AND (emi_id = ? OR (emi_id IS NULL AND customer_id = ?))
+                 AND promised_date IS NOT NULL
+                 AND promised_date >= ?
+               LIMIT 1""",
+            (emi_id, emi["customer_id"], today_local),
+        ).fetchone()
+        if active_commit:
+            stop_reason = "active_payment_commitment"
     planned: dict[str, PlannedReminder] = (
         {} if stop_reason else {p.key: p for p in plan_reminders(snap, policy)}
     )

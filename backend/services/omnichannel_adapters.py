@@ -13,10 +13,11 @@ import logging
 import math
 import os
 import re
+import socket
 import uuid
 from abc import ABC, abstractmethod
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from services.omnichannel_models import (
@@ -80,13 +81,31 @@ class BaseChannelAdapter(ABC):
         """Normalizes address/number according to channel protocol."""
         pass
 
+    def reconcile_send(
+        self,
+        idempotency_key: str,
+        recipient: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> ChannelSendResult | None:
+        """Checks provider records to determine whether an uncertain send was accepted.
+        Returns ChannelSendResult(success=True) if confirmed sent, ChannelSendResult(success=False, status='failed')
+        if confirmed NOT sent, or None if indeterminate (requires manual review).
+        """
+        return None
+
 
 class WhatsAppAdapter(BaseChannelAdapter):
     """Adapter for WhatsApp messaging via the Baileys bridge or fallback direct store."""
 
-    def __init__(self, bridge_url: str = "http://127.0.0.1:8005", timeout_secs: float = 4.0):
+    def __init__(
+        self,
+        bridge_url: str = "http://127.0.0.1:8005",
+        timeout_secs: float = 4.0,
+        strict_provider: bool = False,
+    ):
         self.bridge_url = bridge_url.rstrip("/")
         self.timeout_secs = timeout_secs
+        self.strict_provider = strict_provider
 
     @property
     def channel_type(self) -> ChannelType:
@@ -103,11 +122,24 @@ class WhatsAppAdapter(BaseChannelAdapter):
         metadata: dict[str, Any] | None = None,
     ) -> ChannelSendResult:
         norm_phone = self.normalize_recipient(recipient)
+        meta = metadata or {}
+        idempotency_key = meta.get("idempotency_key")
         provider_msg_id = f"wa_{uuid.uuid4().hex[:12]}"
+
+        payload: dict[str, Any] = {
+            "recipient": norm_phone,
+            "phone": norm_phone,
+            "message": content,
+        }
+        if idempotency_key:
+            payload["idempotency_key"] = str(idempotency_key)
+        if meta.get("send_qr") and meta.get("upi_uri"):
+            payload["send_qr"] = True
+            payload["upi_uri"] = meta["upi_uri"]
 
         # Attempt dispatch via WhatsApp bridge server
         try:
-            req_data = json.dumps({"recipient": norm_phone, "message": content}).encode("utf-8")
+            req_data = json.dumps(payload).encode("utf-8")
             req = Request(
                 f"{self.bridge_url}/send",
                 data=req_data,
@@ -117,7 +149,7 @@ class WhatsAppAdapter(BaseChannelAdapter):
             with urlopen(req, timeout=self.timeout_secs) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("success"):
-                    p_id = data.get("provider_id") or data.get("id") or provider_msg_id
+                    p_id = data.get("provider_id") or data.get("message_id") or data.get("id") or provider_msg_id
                     return ChannelSendResult(
                         success=True,
                         channel="WhatsApp",
@@ -128,10 +160,103 @@ class WhatsAppAdapter(BaseChannelAdapter):
                         segments=1,
                         raw_response=data,
                     )
+                return ChannelSendResult(
+                    success=False,
+                    channel="WhatsApp",
+                    recipient=norm_phone,
+                    provider_message_id="",
+                    status="failed",
+                    error=str(data.get("error") or "Provider rejected send"),
+                    character_count=len(content),
+                    segments=1,
+                    raw_response=data,
+                )
+        except HTTPError as exc:
+            if exc.code in (504, 408):
+                return ChannelSendResult(
+                    success=False,
+                    channel="WhatsApp",
+                    recipient=norm_phone,
+                    provider_message_id="",
+                    status="uncertain",
+                    error=f"Gateway timeout HTTP {exc.code}",
+                    character_count=len(content),
+                    segments=1,
+                )
+            if self.strict_provider:
+                return ChannelSendResult(
+                    success=False,
+                    channel="WhatsApp",
+                    recipient=norm_phone,
+                    provider_message_id="",
+                    status="failed",
+                    error=f"HTTP {exc.code}: {exc.reason}",
+                    character_count=len(content),
+                    segments=1,
+                )
+            logger.info("WhatsApp bridge returned HTTP %s; using local outbox fallback.", exc.code)
+        except (TimeoutError, socket.timeout) as exc:
+            return ChannelSendResult(
+                success=False,
+                channel="WhatsApp",
+                recipient=norm_phone,
+                provider_message_id="",
+                status="uncertain",
+                error=f"Timeout waiting for WhatsApp provider: {exc}",
+                character_count=len(content),
+                segments=1,
+            )
+        except URLError as exc:
+            reason_str = str(getattr(exc, "reason", exc)).lower()
+            if "timed out" in reason_str or isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+                return ChannelSendResult(
+                    success=False,
+                    channel="WhatsApp",
+                    recipient=norm_phone,
+                    provider_message_id="",
+                    status="uncertain",
+                    error=f"Timeout reaching WhatsApp provider: {exc}",
+                    character_count=len(content),
+                    segments=1,
+                )
+            if self.strict_provider:
+                return ChannelSendResult(
+                    success=False,
+                    channel="WhatsApp",
+                    recipient=norm_phone,
+                    provider_message_id="",
+                    status="failed",
+                    error=f"Bridge unreachable: {exc}",
+                    character_count=len(content),
+                    segments=1,
+                )
+            logger.info("WhatsApp bridge unavailable or in local mode: %s. Using direct dispatch.", exc)
         except Exception as exc:
+            if "timed out" in str(exc).lower():
+                return ChannelSendResult(
+                    success=False,
+                    channel="WhatsApp",
+                    recipient=norm_phone,
+                    provider_message_id="",
+                    status="uncertain",
+                    error=f"Timeout error: {exc}",
+                    character_count=len(content),
+                    segments=1,
+                )
+            if self.strict_provider:
+                return ChannelSendResult(
+                    success=False,
+                    channel="WhatsApp",
+                    recipient=norm_phone,
+                    provider_message_id="",
+                    status="failed",
+                    error=str(exc),
+                    character_count=len(content),
+                    segments=1,
+                )
             logger.info("WhatsApp bridge unavailable or in local mode: %s. Using direct dispatch.", exc)
 
-        # Local success / outbox fallback
+        # Local success / outbox fallback when non-strict dev bridge is offline/unlinked
         return ChannelSendResult(
             success=True,
             channel="WhatsApp",
@@ -142,6 +267,49 @@ class WhatsAppAdapter(BaseChannelAdapter):
             segments=1,
             raw_response={"mode": "local_outbox", "bridge_url": self.bridge_url},
         )
+
+    def reconcile_send(
+        self,
+        idempotency_key: str,
+        recipient: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> ChannelSendResult | None:
+        norm_phone = self.normalize_recipient(recipient)
+        try:
+            req = Request(f"{self.bridge_url}/send/status/{idempotency_key}", method="GET")
+            with urlopen(req, timeout=self.timeout_secs) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("found"):
+                if data.get("success"):
+                    p_id = data.get("provider_id") or data.get("message_id") or ""
+                    return ChannelSendResult(
+                        success=True,
+                        channel="WhatsApp",
+                        recipient=norm_phone,
+                        provider_message_id=p_id,
+                        status="sent",
+                        raw_response=data,
+                    )
+                return ChannelSendResult(
+                    success=False,
+                    channel="WhatsApp",
+                    recipient=norm_phone,
+                    provider_message_id="",
+                    status="failed",
+                    error=str(data.get("error") or "Provider send failed"),
+                    raw_response=data,
+                )
+            return ChannelSendResult(
+                success=False,
+                channel="WhatsApp",
+                recipient=norm_phone,
+                provider_message_id="",
+                status="failed",
+                error="not_found_on_provider",
+                raw_response=data,
+            )
+        except Exception:
+            return None
 
     def parse_inbound_webhook(
         self,

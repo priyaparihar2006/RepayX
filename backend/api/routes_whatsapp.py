@@ -101,10 +101,18 @@ class AutoDispatchRequest(BaseModel):
 
 class IncomingMessageWebhook(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    phone: str
-    message: str
+    phone: str = ""
+    message: str = ""
+    message_id: str | None = None
+    id: str | None = None
     jid: str | None = None
+    account_phone: str | None = None
+    account_jid: str | None = None
+    to: str | None = None
     timestamp: str | None = None
+    from_me: bool = False
+    event_type: str = "message"
+    statuses: list[dict[str, Any]] | None = None
 
 
 @router.get("/status")
@@ -256,55 +264,83 @@ def ai_auto_outreach(
     return {"success": True, **result}
 
 
+def _get_omnichannel(request: Request):
+    omni = getattr(request.app.state, "omnichannel", None)
+    if omni is None:
+        from services.omnichannel_service import OmnichannelService
+        omni = OmnichannelService()
+        request.app.state.omnichannel = omni
+    return omni
+
+
+def _dispatch_whatsapp_inbound(body: IncomingMessageWebhook, request: Request) -> dict[str, Any]:
+    """Process an inbound WhatsApp message via the deduplicated omnichannel pipeline."""
+    event_kind = (body.event_type or "message").strip().lower()
+    if body.from_me or event_kind != "message" or body.statuses:
+        omni = _get_omnichannel(request)
+        if body.statuses:
+            for st in body.statuses:
+                omni.record_delivery_status(
+                    channel="WhatsApp",
+                    provider_message_id=str(st.get("id") or st.get("provider_message_id") or ""),
+                    status=str(st.get("status") or ""),
+                    error=st.get("error"),
+                )
+        return {
+            "success": True,
+            "ignored": True,
+            "reason": "non_customer_event",
+            "auto_reply": False,
+            "dispatched_by_backend": True,
+        }
+
+    if not body.phone.strip() or not body.message.strip():
+        return {
+            "success": True,
+            "ignored": True,
+            "reason": "empty_message",
+            "auto_reply": False,
+            "dispatched_by_backend": True,
+        }
+
+    omni = _get_omnichannel(request)
+    msg_id = body.message_id or body.id
+    recipient = body.account_phone or body.to or ""
+    omni_res = omni.handle_inbound_message(
+        channel="WhatsApp",
+        sender=body.phone,
+        content=body.message,
+        recipient=recipient,
+        provider_message_id=msg_id,
+        message_timestamp=body.timestamp,
+    )
+    return {
+        "success": True,
+        "dispatched_by_backend": True,
+        "duplicate": bool(omni_res.get("duplicate")),
+        "auto_reply": bool(omni_res.get("ai_replied")),
+        "reply": omni_res.get("reply_text"),
+        "reply_text": omni_res.get("reply_text"),
+        "intent": omni_res.get("intent"),
+        "sentiment": omni_res.get("sentiment"),
+        "confidence": omni_res.get("confidence"),
+        "language": omni_res.get("language"),
+        "human_handoff": omni_res.get("human_handoff"),
+        "handoff_reason": omni_res.get("handoff_reason"),
+        "borrower": omni_res.get("customer"),
+        "outbox_status": omni_res.get("outbox_status"),
+        "qr_sent": bool(omni_res.get("qr_sent")),
+    }
+
+
 @router.post("/webhook/incoming")
-def incoming_webhook(body: IncomingMessageWebhook, request: Request, messaging: WhatsAppService = Depends(service)):
-    # Sync with omnichannel architecture
-    if hasattr(request.app.state, "omnichannel"):
-        try:
-            omni_res = request.app.state.omnichannel.handle_inbound_message(
-                channel="WhatsApp",
-                sender=body.phone,
-                content=body.message,
-                provider_message_id=body.jid,
-            )
-            if omni_res.get("ai_replied") and omni_res.get("reply_text"):
-                return {
-                    "success": True,
-                    "auto_reply": True,
-                    "reply": omni_res["reply_text"],
-                    "reply_text": omni_res["reply_text"],
-                    "intent": omni_res.get("intent"),
-                    "human_handoff": omni_res.get("human_handoff"),
-                }
-        except Exception as exc:
-            pass
-    result = messaging.handle_incoming_ai_chat(phone=body.phone, message_text=body.message)
-    return result
+def incoming_webhook(body: IncomingMessageWebhook, request: Request):
+    return _dispatch_whatsapp_inbound(body, request)
 
 
 @router.post("/ai-chat-reply")
-def ai_chat_reply(body: IncomingMessageWebhook, request: Request, messaging: WhatsAppService = Depends(service)):
-    if hasattr(request.app.state, "omnichannel"):
-        try:
-            omni_res = request.app.state.omnichannel.handle_inbound_message(
-                channel="WhatsApp",
-                sender=body.phone,
-                content=body.message,
-                provider_message_id=body.jid,
-            )
-            if omni_res.get("ai_replied") and omni_res.get("reply_text"):
-                return {
-                    "success": True,
-                    "auto_reply": True,
-                    "reply": omni_res["reply_text"],
-                    "reply_text": omni_res["reply_text"],
-                    "intent": omni_res.get("intent"),
-                    "human_handoff": omni_res.get("human_handoff"),
-                }
-        except Exception:
-            pass
-    result = messaging.handle_incoming_ai_chat(phone=body.phone, message_text=body.message)
-    return result
+def ai_chat_reply(body: IncomingMessageWebhook, request: Request):
+    return _dispatch_whatsapp_inbound(body, request)
 
 
 @router.get("/download/json")

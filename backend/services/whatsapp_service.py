@@ -1008,14 +1008,18 @@ class WhatsAppService:
                 pass
 
         if not user_record:
-            user_record = {
-                "customer_id": 385057,
-                "customer_name": "Valued Borrower",
-                "total_loan_amount": 100000.00,
-                "emi_paid_amount": 36497.49,
-                "emi_left_to_repay": 63502.51,
-                "days_past_due": 40,
-                "emis_paid_count": 3,
+            # Unverified caller: never substitute another customer's balance or send payment demands.
+            reply_unverified = (
+                "Thank you for contacting RepayX. We could not verify a loan account for this number. "
+                "Please share your registered loan reference so our support team can assist you."
+            )
+            return {
+                "success": True,
+                "auto_reply": True,
+                "reply": reply_unverified,
+                "reply_text": reply_unverified,
+                "has_upi_qr": False,
+                "borrower": None,
             }
 
         name = user_record.get("customer_name", "Borrower")
@@ -1026,48 +1030,38 @@ class WhatsAppService:
         late_days = int(user_record.get("days_past_due", 0))
 
         link = user_record.get("payment_link")
-        if not link or "pay.repayx.ai" in str(link):
-            try:
-                plink_obj = razorpay_service.get_or_create_payment_link(
-                    customer_id=str(cid),
-                    customer_name=name,
-                    loan_id=f"LN_{cid}",
-                    amount=left_emi,
-                    phone=phone,
-                )
-                link = plink_obj.short_url
-            except Exception:
-                link = f"https://rzp.io/i/plink_{cid}"
+        if left_emi > 0 and (not link or "pay.repayx.ai" in str(link)):
+            link = str(link or "")
 
         query = message_text.lower()
-        if any(w in query for w in ["balance", "left", "how much", "amount", "due", "pending"]):
+        if left_emi <= 0 or str(user_record.get("status", "")).lower() == "fully paid":
+            ai_reply = (
+                f"Hello {name}, our records show your Loan #{cid} has no pending overdue balance. "
+                "Let us know if you need any further assistance."
+            )
+        elif any(w in query for w in ["balance", "left", "how much", "amount", "due", "pending"]):
             ai_reply = (
                 f"Hello {name}, here are your RepayX Loan #{cid} details:\n\n"
                 f"• Total Loan Taken: ₹{total_loan:,.2f}\n"
                 f"• Total EMI Paid: ₹{paid_emi:,.2f}\n"
                 f"• Remaining EMI Balance Left: ₹{left_emi:,.2f}\n"
                 f"• Status: {late_days} days past due.\n\n"
-                f"You can clear your payment instantly here: {link}"
+                + (f"You can clear your payment securely here: {link}" if link else "")
             )
         elif any(w in query for w in ["link", "pay", "payment", "upi", "qr"]):
             ai_reply = (
-                f"Hello {name}, your secure RepayX payment link for Loan #{cid} is: {link}\n\n"
-                f"Remaining amount due: ₹{left_emi:,.2f}. You can pay via UPI, NetBanking, or Debit Card."
-            )
-        elif any(w in query for w in ["discount", "concession", "waiver", "settlement", "ots"]):
-            ai_reply = (
-                f"Dear {name}, RepayX can offer you a special late fee concession if you clear your overdue principal today. "
-                f"Settle your pending balance of ₹{left_emi:,.2f} using this link: {link}"
+                f"Hello {name}, "
+                + (f"your verified RepayX payment link for Loan #{cid} is: {link}\n\n" if link else "")
+                + f"Remaining amount due: ₹{left_emi:,.2f}. You can pay via UPI, NetBanking, or Debit Card."
             )
         elif any(w in query for w in ["hello", "hi", "hey", "help", "who"]):
             ai_reply = (
-                f"Hello {name}! I am RepayX AI Assistant. Your active Loan #{cid} has an outstanding balance of ₹{left_emi:,.2f}. "
-                f"How can I assist with your EMI repayment today? Pay here: {link}"
+                f"Hello {name}! Your active Loan #{cid} has an outstanding balance of ₹{left_emi:,.2f}. "
+                + (f"How can I assist with your EMI repayment today? Pay here: {link}" if link else "How can I assist you today?")
             )
         else:
             ai_reply = (
-                f"Thank you for contacting RepayX, {name}. Regarding your Loan #{cid} (Remaining Balance: ₹{left_emi:,.2f}): "
-                f"Our recovery team has noted your query. To prevent further late interest, please settle your EMI: {link}"
+                f"Thank you for contacting RepayX, {name}. Could you please clarify how we can assist with your Loan #{cid}?"
             )
 
         # Store incoming message in database
@@ -1084,8 +1078,7 @@ class WhatsAppService:
             "auto_reply": True,
             "reply": ai_reply,
             "reply_text": ai_reply,
-            "has_upi_qr": True,
-            "upi_uri": f"upi://pay?pa=repayx.recovery@icici&pn=RepayX%20Loan%20Recovery&am={left_emi}&cu=INR&tn=EMI%20Payment%20{cid}",
+            "has_upi_qr": False,
             "borrower": {
                 "customer_id": cid,
                 "name": name,

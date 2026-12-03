@@ -65,6 +65,8 @@ class ReminderPolicy(BaseModel):
     suppress_on_payment_claim: bool = True
     auto_reply_enabled: bool = True
     auto_reply_channels: list[Channel] = Field(default_factory=lambda: ["whatsapp", "email"])
+    # Number of verified missed commitments before switching to firm-but-respectful tone (default: 2).
+    missed_commitment_firm_threshold: int = Field(default=2, ge=1, le=20)
 
     @field_validator("default_reminder_time", "contact_window_start", "contact_window_end")
     @classmethod
@@ -104,6 +106,7 @@ def defaults_from_config(config: AutomationConfig) -> ReminderPolicy:
         default_reminder_time=config.default_reminder_time,
         contact_window_start=config.contact_window_start,
         contact_window_end=config.contact_window_end,
+        missed_commitment_firm_threshold=config.missed_commitment_firm_threshold,
     )
 
 
