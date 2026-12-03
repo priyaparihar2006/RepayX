@@ -31,6 +31,41 @@ async function createBridge(deps = {}) {
   let socket = null, state = 'DISCONNECTED', qrImage = null, qrExpires = 0, user = null;
   let initPromise = null, credsSavePromise = Promise.resolve(), reconnectTimer, reconnects = 0, qrCount = 0, error = null, pairingReady = false, generation = 0;
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const webhookUrl = deps.webhookUrl || process.env.REPAYX_WEBHOOK_URL || 'http://127.0.0.1:8000/api/whatsapp/webhook/incoming';
+  const idempotencyStore = new Map();
+
+  function parseMessageTimestamp(rawTs) {
+    if (!rawTs) return new Date().toISOString();
+    let sec = rawTs;
+    if (typeof rawTs === 'object' && typeof rawTs.low === 'number') {
+      sec = rawTs.low;
+    }
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return new Date().toISOString();
+    const ms = n > 1e12 ? n : n * 1000;
+    return new Date(ms).toISOString();
+  }
+
+  function extractInboundText(message) {
+    if (!message || typeof message !== 'object') return '';
+    const inner = message.ephemeralMessage?.message || message.viewOnceMessage?.message || message;
+    if (inner.protocolMessage || inner.reactionMessage || inner.pollUpdateMessage) return '';
+    return (
+      inner.conversation ||
+      inner.extendedTextMessage?.text ||
+      inner.imageMessage?.caption ||
+      inner.videoMessage?.caption ||
+      inner.buttonsResponseMessage?.selectedDisplayText ||
+      inner.listResponseMessage?.title ||
+      ''
+    );
+  }
+
+  function formatAccountPhone(jid) {
+    if (!jid) return null;
+    const digits = String(jid).split('@')[0].split(':')[0].replace(/\D/g, '');
+    return digits ? '+' + digits : null;
+  }
 
   // Persistent store for sent & received messages to fulfill getMessage retry requests (eliminates "Waiting for this message")
   const messageStorePath = path.join(authDir, 'message_store.json');
@@ -183,65 +218,58 @@ async function createBridge(deps = {}) {
         }
         if (type !== 'notify') return;
         for (const msg of incomingMsgs) {
-          if (!msg.message || msg.key.fromMe) continue;
-          const remoteJid = msg.key.remoteJid || '';
-          const altJid = msg.key.remoteJidAlt || '';
+          if (!msg.message || msg.key?.fromMe) continue;
+          const remoteJid = msg.key?.remoteJid || '';
+          if (!remoteJid || remoteJid === 'status@broadcast') continue;
+          const altJid = msg.key?.remoteJidAlt || '';
           const pnJid = remoteJid.endsWith('@s.whatsapp.net') ? remoteJid : (altJid.endsWith('@s.whatsapp.net') ? altJid : '');
           if (!pnJid) continue;
-          const senderPhone = pnJid.split('@')[0].replace(/\D/g, '');
-          const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
-          if (!text.trim()) continue;
+          const senderPhone = pnJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+          const text = extractInboundText(msg.message);
+          if (!senderPhone || !text.trim()) continue;
 
-          console.log(`[WhatsApp] Incoming message from +${senderPhone}: "${text}"`);
+          const msgId = msg.key?.id || null;
+          const accountJid = current.user?.id || null;
+          const accountPhone = formatAccountPhone(accountJid) || ('+' + EXPECTED_SENDER);
+          const msgIsoTs = parseMessageTimestamp(msg.messageTimestamp);
 
-          // Forward to FastAPI AI Conversation Agent
+          console.log(`[WhatsApp] Incoming message from +${senderPhone} (id=${msgId || 'none'}): "${text}"`);
+
+          // Forward to FastAPI webhook (backend owns dedup, outbox & single reply dispatch)
           try {
-            const fetch = globalThis.fetch || (await import('node-fetch')).default;
-            const res = await fetch('http://127.0.0.1:8000/api/whatsapp/webhook/incoming', {
+            const fetchFn = globalThis.fetch || (await import('node-fetch')).default;
+            const res = await fetchFn(webhookUrl, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 phone: '+' + senderPhone,
                 message: text,
+                message_id: msgId,
                 jid: remoteJid,
-                timestamp: new Date().toISOString(),
+                account_phone: accountPhone,
+                account_jid: accountJid,
+                timestamp: msgIsoTs,
+                from_me: false,
+                event_type: 'message',
               }),
             });
             const data = await res.json();
-            if (isLive() && data?.auto_reply && data?.reply_text) {
-              console.log(`[WhatsApp] AI Auto-Reply to +${senderPhone}: "${data.reply_text.substring(0, 60)}..."`);
-              const replyRes = await current.sendMessage(remoteJid, { text: data.reply_text });
+            // Only send here if backend explicitly delegates dispatch (not when dispatched_by_backend / duplicate / ignored)
+            if (isLive() && !data?.dispatched_by_backend && !data?.duplicate && !data?.ignored && data?.auto_reply && data?.reply_text) {
+              console.log(`[WhatsApp] Legacy Auto-Reply to +${senderPhone}: "${data.reply_text.substring(0, 60)}..."`);
+              let replyRes;
+              if (data?.send_qr && typeof data?.upi_uri === 'string' && data.upi_uri.startsWith('upi://pay')) {
+                const qrBuf = await QRCode.toBuffer(data.upi_uri, {
+                  width: 450,
+                  margin: 2,
+                  color: { dark: '#173D22', light: '#FFFFFF' },
+                });
+                replyRes = await current.sendMessage(remoteJid, { image: qrBuf, caption: data.reply_text });
+              } else {
+                replyRes = await current.sendMessage(remoteJid, { text: data.reply_text });
+              }
               if (replyRes?.key?.id) {
                 storeMessage(replyRes.key.id, replyRes.message || replyRes);
-              }
-
-              // Also embed & send Dynamic UPI QR code image directly in the WhatsApp chat if payment intent
-              if (data?.has_upi_qr || /pay|upi|qr|emi|balance|settle|due/i.test(text)) {
-                try {
-                  const borrowerName = data?.borrower?.name || 'Valued Customer';
-                  const emiAmount = data?.borrower?.emi_left_to_repay || 14200;
-                  const loanId = data?.borrower?.loan_id || 'LN1002';
-                  const upiLink =
-                    data?.upi_uri ||
-                    `upi://pay?pa=repayx.recovery@icici&pn=RepayX%20Loan%20Recovery&am=${emiAmount}&cu=INR&tn=EMI%20Payment%20${loanId}`;
-                  const qrBuf = await QRCode.toBuffer(upiLink, {
-                    width: 450,
-                    margin: 2,
-                    color: { dark: '#173D22', light: '#FFFFFF' },
-                  });
-                  console.log(`[WhatsApp] 📷 Sending Dynamic UPI QR Image to +${senderPhone}...`);
-                  const qrMsg = await current.sendMessage(remoteJid, {
-                    image: qrBuf,
-                    caption: `*Dynamic UPI Payment Intent - RepayX*\n\nBorrower: ${borrowerName}\nLoan ID: ${loanId}\nEMI Due: ₹${emiAmount.toLocaleString(
-                      'en-IN'
-                    )}\n\nVPA: repayx.recovery@icici\nScan or click to pay instantly:\n${upiLink}`,
-                  });
-                  if (qrMsg?.key?.id) {
-                    storeMessage(qrMsg.key.id, qrMsg.message || qrMsg);
-                  }
-                } catch (qrErr) {
-                  console.warn('[WhatsApp] Auto-reply QR image error:', qrErr.message);
-                }
               }
             }
           } catch (webhookErr) {
@@ -445,6 +473,14 @@ async function createBridge(deps = {}) {
     }
   });
 
+  app.get('/send/status/:key', (req, res) => {
+    const key = String(req.params.key || '').trim();
+    if (!key) return res.status(400).json({ found: false, error: 'Missing idempotency key.' });
+    const cached = idempotencyStore.get(key);
+    if (!cached) return res.json({ found: false });
+    return res.json({ found: true, ...cached });
+  });
+
   app.post('/send', async (req, res) => {
     if (!isLive()) return res.status(403).json({ success: false, error: 'Sandbox mode: live WhatsApp sending is disabled.' });
     let phone = String(req.body.phone || req.body.recipient || '').replace(/\D/g, '');
@@ -458,6 +494,12 @@ async function createBridge(deps = {}) {
     }
     if (user && user.phone_number && user.phone_number === '+919999999999') {
       return res.status(403).json({ success: false, error: 'The linked account must be +91 8650629360.' });
+    }
+
+    const idempotencyKey = String(req.body.idempotency_key || req.body.request_id || '').trim();
+    if (idempotencyKey && idempotencyStore.has(idempotencyKey)) {
+      const prev = idempotencyStore.get(idempotencyKey);
+      return res.json({ ...prev, duplicate: true });
     }
 
     try {
@@ -474,44 +516,27 @@ async function createBridge(deps = {}) {
       } catch {}
       await wait(800);
 
-      // Step 2: Send text message
-      console.log(`[WhatsApp] Sending message to ${targetJid}...`);
-      const result = await socket.sendMessage(targetJid, { text: message });
+      // Step 2: Single WhatsApp message (media+caption when verified QR is explicitly requested, else text only)
+      let result;
+      const sendQr = Boolean(req.body.send_qr) && typeof req.body.upi_uri === 'string' && req.body.upi_uri.startsWith('upi://pay');
+      if (sendQr) {
+        const qrBuf = await QRCode.toBuffer(req.body.upi_uri, {
+          width: 450,
+          margin: 2,
+          color: { dark: '#173D22', light: '#FFFFFF' },
+        });
+        console.log(`[WhatsApp] Sending single QR+caption message to ${targetJid}...`);
+        result = await socket.sendMessage(targetJid, {
+          image: qrBuf,
+          caption: message,
+        });
+      } else {
+        console.log(`[WhatsApp] Sending message to ${targetJid}...`);
+        result = await socket.sendMessage(targetJid, { text: message });
+      }
       if (!result?.key?.id) throw new Error('Missing provider message ID');
       storeMessage(result.key.id, result.message || result);
-      console.log(`[WhatsApp] ✅ Sent text successfully: ${result.key.id}`);
-
-      // Step 2.5: Send Dynamic UPI QR Code image embedded in WhatsApp chat if requested or payment link
-      if (
-        req.body.has_upi_qr ||
-        req.body.send_qr ||
-        req.body.upi_uri ||
-        /repayx\.ai\/inv|upi:\/\/pay/i.test(message)
-      ) {
-        try {
-          const upiUri =
-            req.body.upi_uri ||
-            `upi://pay?pa=repayx.recovery@icici&pn=RepayX%20Loan%20Recovery&am=${
-              req.body.amount || 14200
-            }&cu=INR&tn=EMI%20Repayment`;
-          const qrBuf = await QRCode.toBuffer(upiUri, {
-            width: 450,
-            margin: 2,
-            color: { dark: '#173D22', light: '#FFFFFF' },
-          });
-          console.log(`[WhatsApp] 📷 Sending Dynamic UPI QR Code image to ${targetJid}...`);
-          const qrRes = await socket.sendMessage(targetJid, {
-            image: qrBuf,
-            caption: `*Dynamic UPI Payment Intent - RepayX*\nScan with Google Pay, PhonePe, Paytm, or WhatsApp Pay to complete instant repayment.\n\nVirtual Payment Address: repayx.recovery@icici\nDirect Pay Link: ${upiUri}`,
-          });
-          if (qrRes?.key?.id) {
-            storeMessage(qrRes.key.id, qrRes.message || qrRes);
-            console.log(`[WhatsApp] 📷 ✅ UPI QR delivered: ${qrRes.key.id}`);
-          }
-        } catch (qrErr) {
-          console.warn('[WhatsApp] QR image dispatch error:', qrErr.message);
-        }
-      }
+      console.log(`[WhatsApp] ✅ Sent message successfully: ${result.key.id}`);
 
       let voiceSent = false;
       let voiceMessageId = null;
@@ -602,15 +627,24 @@ async function createBridge(deps = {}) {
         try { await socket.sendPresenceUpdate('paused', targetJid); } catch {}
       }
 
-      res.json({
+      const payload = {
         success: true,
         message_id: result.key.id,
         provider_id: result.key.id,
         recipient: '+' + phone,
         status: 'sent',
+        qr_sent: sendQr,
         voice_sent: voiceSent,
         voice_message_id: voiceMessageId,
-      });
+      };
+      if (idempotencyKey) {
+        if (idempotencyStore.size > 1000) {
+          const oldest = idempotencyStore.keys().next().value;
+          idempotencyStore.delete(oldest);
+        }
+        idempotencyStore.set(idempotencyKey, payload);
+      }
+      res.json(payload);
     } catch (err) {
       console.error('[WhatsApp] Send failed:', err.message);
       res.status(502).json({ success: false, error: 'WhatsApp send failed: ' + err.message });
