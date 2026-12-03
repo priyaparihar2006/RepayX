@@ -696,7 +696,7 @@ export function WhatsAppPage() {
   const qrRemaining = Math.max(0, Math.ceil((qrDeadline - now) / 1000));
   const qrExpired = !connected && !authenticating && ((!status?.qr_code && status?.status === 'QR_EXPIRED') || (!!status?.qr_code && qrRemaining <= 0));
   const waitingForScan = !connected && !authenticating && !qrExpired && !!status?.qr_code && qrRemaining > 0;
-  const isGenerating = generating || status?.status === 'GENERATING';
+  const isGenerating = generating || status?.status === 'GENERATING' || (status?.status === 'CONNECTING' && !status?.qr_code);
   const hasError = !connected && !isGenerating && !waitingForScan && !authenticating && !qrExpired && (status?.status === 'ERROR' || status?.status === 'OFFLINE' || !!error);
   const notConnected = !connected && !isGenerating && !waitingForScan && !authenticating && !qrExpired && !hasError;
 
@@ -738,7 +738,7 @@ export function WhatsAppPage() {
     if (qrExpired && !generating && !connected && !authenticating) {
       const autoTimer = setTimeout(() => {
         void generateQR();
-      }, 2000);
+      }, 4000);
       return () => clearTimeout(autoTimer);
     }
   }, [qrExpired, generating, connected, authenticating]);
